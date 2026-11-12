@@ -19,3 +19,8 @@ init/
 
 # Local credential notes - never commit
 INFO.txt
+
+# Local builder progress and verification reports
+/_heartbeat.txt
+/_report.md
+/.ai-router-partial-*.md

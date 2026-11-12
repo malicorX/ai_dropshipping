@@ -1,0 +1,193 @@
+"""B0 contracts: fake pages only; no browser or network is used here."""
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from tools import browser_spike as spike
+
+
+def snapshot(*, heading="Verkäufer-Cockpit Pro", fields=None, buttons=None,
+             links=None, password=False, challenge=False, x=-32000, y=-32000):
+    return {
+        "headings": [heading], "has_password": password,
+        "has_signout": False, "challenge": challenge,
+        "buttons": buttons or [], "links": links or [], "fields": fields or [],
+        "window": {"screenX": x, "screenY": y, "outerWidth": 1280, "outerHeight": 900},
+    }
+
+
+class FakePage:
+    def __init__(self, *, hub_url="https://www.ebay.de/sh/ovw", hub=None,
+                 sell_url="https://www.ebay.de/sl/sell", sell=None):
+        self.url = "about:blank"
+        self.hub_url, self.sell_url = hub_url, sell_url
+        self.hub = snapshot() if hub is None else hub
+        self.sell = snapshot(heading="Was möchten Sie verkaufen?") if sell is None else sell
+        self.current = self.hub
+        self.navigations = []
+        self.shots = []
+        self.scripts = []
+
+    def goto(self, url, **kwargs):
+        self.navigations.append(url)
+        if url == "https://www.ebay.de/sh/ovw":
+            self.url, self.current = self.hub_url, self.hub
+        elif url == "https://www.ebay.de/sl/sell":
+            self.url, self.current = self.sell_url, self.sell
+        else:
+            raise AssertionError(f"Unexpected navigation: {url}")
+
+    def evaluate(self, script):
+        self.scripts.append(script)
+        return copy.deepcopy(self.current)
+
+    def screenshot(self, *, path, **kwargs):
+        self.shots.append(path)
+        Path(path).write_bytes(b"fake screenshot")
+
+    def forbidden(self, *args, **kwargs):
+        raise AssertionError("B0 attempted a forbidden browser interaction")
+
+    click = fill = type = bring_to_front = press = forbidden
+
+
+@pytest.mark.parametrize("url,evidence,expected", [
+    ("https://www.ebay.de/sh/ovw", snapshot(), "LOGGED_IN"),
+    ("https://www.ebay.de/sh/ovw?token=secret", snapshot(heading="Seller Hub"), "LOGGED_IN"),
+    ("https://signin.ebay.de/ws/eBayISAPI.dll?SignIn&token=secret", snapshot(), "LOGGED_OUT"),
+    ("https://www.ebay.de/signin/", snapshot(), "LOGGED_OUT"),
+    ("https://www.ebay.de/sh/ovw", snapshot(password=True), "LOGGED_OUT"),
+    ("https://www.ebay.de/sh/ovw", snapshot(challenge=True), "LOGGED_OUT"),
+    ("https://www.ebay.de/sh/ovw", snapshot(heading=""), "LOGGED_OUT"),
+    ("https://www.ebay.de/", snapshot(), "LOGGED_OUT"),
+    ("https://www.ebay.de.attacker.invalid/sh/ovw", snapshot(), "LOGGED_OUT"),
+])
+def test_session_decision(url, evidence, expected):
+    assert spike.decide_session(url, evidence)[0] == expected
+
+
+def test_logged_out_returns_three_without_sell_navigation(tmp_path, capsys):
+    page = FakePage(hub_url="https://signin.ebay.de/?secret=do-not-log")
+    assert spike.run_spike(page, tmp_path) == 3
+    out = capsys.readouterr().out
+    assert "bitte tools/browser_login.py ausfuehren" in out
+    assert "do-not-log" not in out
+    assert page.navigations == ["https://www.ebay.de/sh/ovw"]
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["session"]["status"] == "LOGGED_OUT"
+    assert report["click_allowlist_candidates"] == []
+    assert not page.shots  # Never capture credentials on a sign-in page.
+
+
+def test_form_map_shape_exact_labels_and_read_only_run(tmp_path):
+    fields = [
+        {"label": "Titel", "type": "text", "required": True},
+        {"label": "Preis", "type": "number", "required": True},
+        {"label": "Artikelbeschreibung", "type": "textarea", "required": False},
+    ]
+    page = FakePage(sell_url="https://www.ebay.de/sl/sell?token=secret#private",
+                    sell=snapshot(heading="Angebot erstellen", fields=fields,
+                                  buttons=["Vorschau", "Entwurf speichern", "Angebot einstellen"],
+                                  links=["Hilfe", "Abbrechen"]))
+    assert spike.run_spike(page, tmp_path) == 0
+    raw = (tmp_path / "b0_form_map.json").read_text(encoding="utf-8")
+    report = json.loads(raw)
+    assert "secret" not in raw and "private" not in raw
+    assert report["schema_version"] == 1
+    assert report["session"]["status"] == "LOGGED_IN"
+    assert report["url_path"] == "/sl/sell"
+    assert report["buttons"] == ["Vorschau", "Entwurf speichern", "Angebot einstellen"]
+    assert report["links"] == ["Hilfe", "Abbrechen"]
+    assert report["fields"] == fields
+    assert report["click_allowlist_candidates"] == ["Vorschau", "Entwurf speichern"]
+    assert report["missing_expected_labels"] == []
+    assert report["form_detected"] is True
+    assert report["stop_reason"] == "listing_form_observed"
+    assert report["window"]["screenX"] == -32000
+    assert report["window"]["screenY"] == -32000
+    assert report["window"]["off_screen"] is True
+    assert (tmp_path / report["screenshot"]).is_file()
+    assert page.navigations == ["https://www.ebay.de/sh/ovw", "https://www.ebay.de/sl/sell"]
+
+
+def test_sell_entry_stops_without_guessing_labels_or_following_actions(tmp_path):
+    page = FakePage(sell=snapshot(heading="Was möchten Sie verkaufen?",
+                                 buttons=["Weiter", "Jetzt verkaufen", "Speichern"],
+                                 links=["Angebot erstellen"],
+                                 fields=[{"label": "Suche", "type": "text", "required": False}]))
+    assert spike.run_spike(page, tmp_path) == 0
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["form_detected"] is False
+    assert report["stop_reason"] == "navigation_boundary_no_interaction"
+    assert report["click_allowlist_candidates"] == []
+    assert report["missing_expected_labels"] == ["Vorschau", "Entwurf speichern"]
+
+
+@pytest.mark.parametrize("url,evidence", [
+    ("https://signin.ebay.de/", snapshot()),
+    ("https://www.ebay.de/sl/sell", snapshot(password=True)),
+    ("https://www.ebay.de/sl/sell", snapshot(challenge=True)),
+])
+def test_lost_session_or_challenge_at_sell_stops(tmp_path, url, evidence):
+    page = FakePage(sell_url=url, sell=evidence)
+    assert spike.run_spike(page, tmp_path) == 3
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["click_allowlist_candidates"] == []
+    assert not page.shots
+
+
+@pytest.mark.parametrize("x,y", [(100, 100), (-50, -50), (-32000, 100), (100, -32000)])
+def test_on_screen_window_fails_before_sell(tmp_path, x, y):
+    page = FakePage(hub=snapshot(x=x, y=y))
+    assert spike.run_spike(page, tmp_path) == 4
+    assert page.navigations == ["https://www.ebay.de/sh/ovw"]
+
+
+def test_labels_are_observed_candidates_not_permissions(tmp_path):
+    page = FakePage(sell=snapshot(buttons=["Vorschau ansehen", "Als Entwurf speichern"]))
+    assert spike.run_spike(page, tmp_path) == 0
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["click_allowlist_candidates"] == ["Vorschau ansehen", "Als Entwurf speichern"]
+    assert report["missing_expected_labels"] == ["Vorschau", "Entwurf speichern"]
+
+
+def test_main_returns_logged_out_code_and_closes_context(tmp_path, monkeypatch):
+    page = FakePage(hub_url="https://signin.ebay.de/")
+
+    class Context:
+        pages = [page]
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    context = Context()
+
+    class Runtime:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(spike, "browser_gate_errors", lambda root: [])
+    monkeypatch.setattr(spike, "playwright", Runtime)
+    monkeypatch.setattr(spike, "launch_context", lambda runtime, root: context)
+    monkeypatch.setattr(spike, "REPO_ROOT", tmp_path)
+    assert spike.main([]) == 3
+    assert context.closed
+
+
+def test_gate_blocks_browser_launch(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(spike, "browser_gate_errors", lambda root: ["D1 denied"])
+    monkeypatch.setattr(spike, "REPO_ROOT", tmp_path)
+
+    def forbidden():
+        pytest.fail("Playwright must not load before the freeze gate passes")
+
+    monkeypatch.setattr(spike, "playwright", forbidden)
+    assert spike.main([]) == 2
+    assert "D1 denied" in capsys.readouterr().err
