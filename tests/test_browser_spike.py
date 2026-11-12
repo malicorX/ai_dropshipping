@@ -10,6 +10,13 @@ import pytest
 from tools import browser_spike as spike
 
 
+FORM_URLS = (
+    "https://www.ebay.de/sl/prelist/suggest",
+    "https://www.ebay.de/lstng?mode=AddItem",
+    "https://www.ebay.de/sl/sell",
+)
+
+
 def snapshot(*, heading="Verkäufer-Cockpit Pro", fields=None, buttons=None,
              links=None, password=False, challenge=False, x=-32000, y=-32000):
     return {
@@ -22,7 +29,7 @@ def snapshot(*, heading="Verkäufer-Cockpit Pro", fields=None, buttons=None,
 
 class FakePage:
     def __init__(self, *, hub_url="https://www.ebay.de/sh/ovw", hub=None,
-                 sell_url="https://www.ebay.de/sl/sell", sell=None):
+                 sell_url="https://www.ebay.de/sl/sell", sell=None, candidates=None):
         self.url = "about:blank"
         self.hub_url, self.sell_url = hub_url, sell_url
         self.hub = snapshot() if hub is None else hub
@@ -31,13 +38,19 @@ class FakePage:
         self.navigations = []
         self.shots = []
         self.scripts = []
+        self.candidates = candidates
 
     def goto(self, url, **kwargs):
         self.navigations.append(url)
         if url == "https://www.ebay.de/sh/ovw":
             self.url, self.current = self.hub_url, self.hub
-        elif url == "https://www.ebay.de/sl/sell":
-            self.url, self.current = self.sell_url, self.sell
+        elif url in FORM_URLS:
+            if self.candidates is None:
+                self.url, self.current = self.sell_url, self.sell
+            else:
+                index = len(self.navigations) - 2
+                assert url == FORM_URLS[index], "Candidates must be tried in the authorized order"
+                self.url, self.current = self.candidates[index]
         else:
             raise AssertionError(f"Unexpected navigation: {url}")
 
@@ -53,7 +66,7 @@ class FakePage:
     def forbidden(self, *args, **kwargs):
         raise AssertionError("B0 attempted a forbidden browser interaction")
 
-    click = fill = type = bring_to_front = press = forbidden
+    click = fill = type = bring_to_front = press = focus = submit = dispatchEvent = forbidden
 
 
 @pytest.mark.parametrize("url,evidence,expected", [
@@ -113,7 +126,7 @@ def test_form_map_shape_exact_labels_and_read_only_run(tmp_path):
     assert report["window"]["screenY"] == -32000
     assert report["window"]["off_screen"] is True
     assert (tmp_path / report["screenshot"]).is_file()
-    assert page.navigations == ["https://www.ebay.de/sh/ovw", "https://www.ebay.de/sl/sell"]
+    assert page.navigations == ["https://www.ebay.de/sh/ovw", FORM_URLS[0]]
 
 
 def test_sell_entry_stops_without_guessing_labels_or_following_actions(tmp_path):
@@ -303,3 +316,82 @@ def test_snapshot_script_has_no_mutating_dom_operations_or_field_values():
         r"|\[\s*['\"](?:click|submit|focus|dispatchEvent|value)['\"]\s*\]"
     )
     assert not re.search(forbidden, spike.SNAPSHOT_SCRIPT), "Snapshot must only read DOM metadata"
+
+
+def form_snapshot():
+    return snapshot(heading="Angebot erstellen", buttons=["Vorschau", "Entwurf speichern"],
+                    links=["Hilfe"], fields=[
+                        {"label": "Titel", "type": "text", "required": True},
+                        {"label": "Preis", "type": "number", "required": True},
+                    ])
+
+
+@pytest.mark.parametrize("form_index", [0, 1, 2])
+def test_url_candidates_stop_at_first_form_and_record_every_visit(tmp_path, form_index):
+    candidates = [(url, snapshot(heading="Auswahl", buttons=[f"Weiter {i}"],
+                                links=[f"Hilfe {i}"], fields=[
+                                    {"label": f"Suche {i}", "type": "text", "required": False}
+                                ])) for i, url in enumerate(FORM_URLS)]
+    candidates[form_index] = (FORM_URLS[form_index] + "#private", form_snapshot())
+    page = FakePage(candidates=candidates)
+    assert spike.run_spike(page, tmp_path) == 0
+    assert page.navigations == [spike.SELLER_HUB_URL, *FORM_URLS[:form_index + 1]]
+    raw = (tmp_path / "b0_form_map.json").read_text(encoding="utf-8")
+    report = json.loads(raw)
+    assert "private" not in raw and "mode=AddItem" not in raw
+    assert report["stop_reason"] == "listing_form_observed"
+    assert report["form_detected"] is True
+    assert report["click_allowlist_candidates"] == ["Vorschau", "Entwurf speichern"]
+    assert len(page.shots) == 1
+    assert len(report["navigation"]) == form_index + 2
+    for visit, (url, evidence) in zip(report["navigation"][1:], candidates):
+        assert visit["stage"] == "form_candidate"
+        assert visit["url_path"] == spike.url_path(url)
+        assert visit["requested_path"] == spike.url_path(url)
+        for key in ("buttons", "links", "fields"):
+            assert visit[key] == evidence[key]
+        assert visit["window"]["off_screen"] is True
+
+
+def test_url_candidates_exhaust_at_three_without_following_page_links(tmp_path):
+    candidates = [(url, snapshot(heading="Auswahl", buttons=["Weiter"],
+                                links=["Formular öffnen"])) for url in FORM_URLS]
+    page = FakePage(candidates=candidates)
+    assert spike.run_spike(page, tmp_path) == 0
+    assert page.navigations == [spike.SELLER_HUB_URL, *FORM_URLS]
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "navigation_boundary_no_interaction"
+    assert report["form_detected"] is False
+    assert report["click_allowlist_candidates"] == []
+    assert len(report["navigation"]) == 4
+
+
+@pytest.mark.parametrize("blocked_index", [0, 1, 2])
+@pytest.mark.parametrize("url,evidence,reason,code", [
+    ("https://www.ebay.de/splashui/check", form_snapshot(), "challenge_observed", 3),
+    ("https://signin.ebay.de/", form_snapshot(), "signin_redirect", 3),
+    (FORM_URLS[0], snapshot(password=True), "login_form_observed", 3),
+    (FORM_URLS[0], snapshot(challenge=True), "challenge_observed", 3),
+    ("https://www.ebay.de/unknown", form_snapshot(), "unexpected_sell_path", 3),
+    ("https://other.invalid/sl/sell", form_snapshot(), "unexpected_origin", 3),
+    (FORM_URLS[0], snapshot(x=100, y=100), "window_not_off_screen", 4),
+])
+def test_candidate_block_stops_without_trying_next_url(tmp_path, blocked_index, url, evidence, reason, code):
+    candidates = [(candidate, snapshot(heading="Auswahl")) for candidate in FORM_URLS]
+    candidates[blocked_index] = (url, evidence)
+    page = FakePage(candidates=candidates)
+    assert spike.run_spike(page, tmp_path) == code
+    assert page.navigations == [spike.SELLER_HUB_URL, *FORM_URLS[:blocked_index + 1]]
+    assert not page.shots
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["stop_reason"] == reason
+    assert report["form_detected"] is False
+    assert report["click_allowlist_candidates"] == []
+    assert len(report["navigation"]) == blocked_index + 2
+
+
+def test_candidate_limit_remains_three_if_constant_is_extended(tmp_path, monkeypatch):
+    monkeypatch.setattr(spike, "FORM_CANDIDATE_URLS", (*FORM_URLS, "https://www.ebay.de/extra"))
+    page = FakePage(candidates=[(url, snapshot(heading="Auswahl")) for url in FORM_URLS])
+    assert spike.run_spike(page, tmp_path) == 0
+    assert page.navigations == [spike.SELLER_HUB_URL, *FORM_URLS]

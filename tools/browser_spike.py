@@ -18,6 +18,12 @@ except ImportError:
 
 SELLER_HUB_URL = "https://www.ebay.de/sh/ovw"
 SELL_ENTRY_URL = "https://www.ebay.de/sl/sell"
+# Operator-approved URL-only probes. Never derive destinations from page links.
+FORM_CANDIDATE_URLS = (
+    "https://www.ebay.de/sl/prelist/suggest",
+    "https://www.ebay.de/lstng?mode=AddItem",
+    SELL_ENTRY_URL,
+)
 SELL_ALLOWED_PATHS = frozenset({"/sl/prelist/suggest", "/lstng", "/sl/sell"})
 LOGIN_MESSAGE = "bitte tools/browser_login.py ausfuehren"
 EXPECTED_LABELS = ["Vorschau", "Entwurf speichern"]
@@ -179,47 +185,55 @@ def write_failure_map(data_dir: Path, reason: str, error_type: str | None = None
     write_map(data_dir, report)
 
 
+def navigation_entry(stage: str, requested_url: str, report: dict) -> dict:
+    """Keep metadata for every visit, with path-only requested/landed URLs."""
+    return {"stage": stage, "requested_path": url_path(requested_url),
+            **{key: report[key] for key in ("url_path", "buttons", "links", "fields", "window")}}
+
+
 def run_spike(page, data_dir: Path) -> int:
-    """Only two fixed GET navigations; stop rather than advance any workflow."""
+    """Read the hub, then at most three fixed URLs; never interact with controls."""
     page.goto(SELLER_HUB_URL, wait_until="load", timeout=30000)
     evidence = page.evaluate(SNAPSHOT_SCRIPT)
     status, reason = decide_session(page.url, evidence)
     session = {"status": status, "reason": reason, "url_path": url_path(page.url)}
     report = build_form_map(page.url, evidence, session)
-    report["navigation"] = [{"stage": "seller_hub", "url_path": url_path(page.url),
-                              "window": window_evidence(evidence)}]
+    navigation = [navigation_entry("seller_hub", SELLER_HUB_URL, report)]
+    report["navigation"] = navigation
     if status == "LOGGED_OUT":
         report.update(stop_reason=reason, click_allowlist_candidates=[], form_detected=False)
         write_map(data_dir, report)
         print_session_stop(reason)
         return 3
     if not report["window"]["off_screen"]:
-        report.update(stop_reason="window_not_off_screen", click_allowlist_candidates=[])
+        report.update(stop_reason="window_not_off_screen", click_allowlist_candidates=[], form_detected=False)
         write_map(data_dir, report)
         print("Window is not off-screen; stopped.", file=sys.stderr)
         return 4
 
-    page.goto(SELL_ENTRY_URL, wait_until="load", timeout=30000)
-    evidence = page.evaluate(SNAPSHOT_SCRIPT)
-    navigation = report["navigation"]
-    report = build_form_map(page.url, evidence, session)
-    report["navigation"] = navigation + [{"stage": "sell_entry", "url_path": url_path(page.url),
-                                          "window": window_evidence(evidence)}]
-    blocked = blocked_page_reason(page.url, evidence)
-    if not blocked and url_path(page.url).rstrip("/") not in SELL_ALLOWED_PATHS:
-        blocked = "unexpected_sell_path"
-    if blocked:
-        report.update(stop_reason=blocked, click_allowlist_candidates=[], form_detected=False)
-        report["session"] = {"status": "LOGGED_OUT", "reason": blocked,
-                             "url_path": url_path(page.url)}
-        write_map(data_dir, report)
-        print_session_stop(blocked)
-        return 3
-    if not report["window"]["off_screen"]:
-        report.update(stop_reason="window_not_off_screen", click_allowlist_candidates=[])
-        write_map(data_dir, report)
-        print("Window is not off-screen; stopped.", file=sys.stderr)
-        return 4
+    for candidate_url in FORM_CANDIDATE_URLS[:3]:
+        page.goto(candidate_url, wait_until="load", timeout=30000)
+        evidence = page.evaluate(SNAPSHOT_SCRIPT)
+        report = build_form_map(page.url, evidence, session)
+        navigation.append(navigation_entry("form_candidate", candidate_url, report))
+        report["navigation"] = navigation
+        blocked = blocked_page_reason(page.url, evidence)
+        if not blocked and url_path(page.url).rstrip("/") not in SELL_ALLOWED_PATHS:
+            blocked = "unexpected_sell_path"
+        if blocked:
+            report.update(stop_reason=blocked, click_allowlist_candidates=[], form_detected=False)
+            report["session"] = {"status": "LOGGED_OUT", "reason": blocked,
+                                 "url_path": url_path(page.url)}
+            write_map(data_dir, report)
+            print_session_stop(blocked)
+            return 3
+        if not report["window"]["off_screen"]:
+            report.update(stop_reason="window_not_off_screen", click_allowlist_candidates=[], form_detected=False)
+            write_map(data_dir, report)
+            print("Window is not off-screen; stopped.", file=sys.stderr)
+            return 4
+        if report["form_detected"]:
+            break
 
     shots = data_dir / "b0_shots"
     shots.mkdir(parents=True, exist_ok=True)
