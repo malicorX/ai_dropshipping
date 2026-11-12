@@ -46,19 +46,43 @@ allows B0 without a B0b verdict, as specified in the plan. These checks do not
 authorize filling or publishing. No decisions are changed by the tools.
 
 The spike launches the same profile headed at `--window-position=-32000,-32000`
-and performs at most two fixed navigations:
+and performs the Seller Hub check followed by at most three fixed form probes:
 
 1. `https://www.ebay.de/sh/ovw`: require the expected HTTPS eBay origin and Seller
    Hub path, plus a visible Seller Hub / Verkäufer-Cockpit heading or sign-out
    link evidence. A sign-in URL, visible password control, detected challenge,
    unexpected origin or missing positive evidence stops the run. Ambiguous
    session evidence is conservatively reported as `LOGGED_OUT`, with a reason.
-2. `https://www.ebay.de/sl/sell`: inspect the rendered top-level DOM without
-   interacting. Record the first page reached after normal redirects. Stop there
-   whether it is a listing form or an entry/category/product-selection page.
-   Do not follow arbitrary links or guess creation URLs: even navigation could
-   start a draft. If progress requires a click, consent action, selection or
-   text entry, B0 records the boundary and stops.
+2. Try the operator-approved `FORM_CANDIDATE_URLS` from
+   `tools/browser_spike.py` in this order, using page navigation only:
+   - `https://www.ebay.de/sl/prelist/suggest`
+   - `https://www.ebay.de/lstng?mode=AddItem`
+   - `https://www.ebay.de/sl/sell`
+   Inspect the rendered top-level DOM after each load. Stop at the first page
+   whose field labels show a title and a price or description. If no candidate
+   shows that form evidence, record `navigation_boundary_no_interaction` after
+   the third probe. There are never more than three form probes, even if the
+   module constant is extended. No link destinations are used for navigation.
+
+Every form landing must have the expected HTTPS eBay origin and a path in
+`SELL_ALLOWED_PATHS`: `/sl/prelist/suggest`, `/lstng`, or `/sl/sell` (trailing
+slashes are ignored for this check). An unexpected path stops immediately with
+`unexpected_sell_path`, even if its labels resemble a form. Changing the
+candidate URLs requires reviewing that separate path allowlist too.
+
+At either the hub or any form probe, a path containing `/splashui/` (also a
+terminal `/splashui`) means `challenge_observed`, even with no DOM challenge
+markers. This reason takes precedence over login evidence. A challenge, sign-in
+redirect, password control, unexpected origin/path or unsafe window position
+stops immediately; no remaining candidates are tried. Challenge output says
+`challenge_observed` and does not recommend logging in. Actual sign-in or
+unproven-session output retains `bitte tools/browser_login.py ausfuehren`.
+
+These fixed URLs are the operator-approved extension to the original single
+sell-entry probe. If reaching the form requires a click, consent action,
+selection or text entry after those probes, B0 records the boundary and stops.
+Page loads and normal redirects still execute site JavaScript; the builder has
+not verified their effects on real eBay.
 
 Each navigation waits for the page's `load` event with a 30-second timeout.
 There are no retries, CAPTCHA bypasses or keep-alive requests. Off-screen
@@ -76,11 +100,11 @@ focus the window. This coordinate check is not B1's foreground-event probe.
 | `schema_version`, `captured_at` | Format version 1 and UTC timestamp |
 | `session` | Session decision, evidence reason and URL path |
 | `url_path` | Final path only; query strings and fragments are omitted |
-| `navigation` | Observed paths and window coordinates for the two stages |
+| `navigation` | Hub and each form probe: stage, requested path, landed path, buttons, links, fields and window evidence |
 | `buttons`, `links` | Visible control labels, retaining observed German wording |
 | `fields` | Label, input/control type and HTML/ARIA required flag; no field values |
 | `form_detected` | Heuristic: title field plus price or description field |
-| `stop_reason` | Form observed, interaction boundary, session failure or runtime failure |
+| `stop_reason` | Form observed, interaction boundary, challenge, session/origin/path failure, unsafe window or runtime failure |
 | `click_allowlist_candidates` | Observed preview/save-draft labels only; no permission to click |
 | `missing_expected_labels` | Which of `Vorschau`, `Entwurf speichern` were not observed exactly |
 | `window` | Actual `screenX`, `screenY`, outer dimensions and `off_screen` result |
@@ -95,7 +119,14 @@ the expected exact `Entwurf speichern` is still marked missing. Unknown wording
 is not guessed. B3 must review and pin the real labels before allowing clicks;
 this list is neither an executable allowlist nor proof an action is harmless.
 
-On an authenticated, off-screen, non-challenge sell page, a timestamped viewport
+The top-level labels describe the final page; `navigation` also retains all
+observed button/link labels and field metadata from earlier visits. Requested
+and landed URLs are stored as paths only, including the `/lstng` probe: its
+`mode=AddItem` query is used for navigation but is not persisted. Candidate
+labels come only from the final accepted page, never an earlier probe or an
+expected-label guess. All candidates are cleared when a run is blocked.
+
+On the final allowed, off-screen, non-challenge form-probe page, a timestamped viewport
 screenshot is written under `data/b0_shots/`. It is not a full-page screenshot
 and does not scroll the page. Login/challenge pages are not captured. The profile,
 map and screenshots remain local under git-ignored `data/`; they may contain
@@ -108,7 +139,7 @@ is suppressed because it can include authenticated URLs; only its class is logge
 | `0` | Read-only observation completed; consult `form_detected` and `stop_reason` |
 | `1` | Launch, navigation, extraction, screenshot or output error; no retry |
 | `2` | Startup freeze/routing gate blocked, or invalid CLI arguments |
-| `3` | Session absent, lost, challenged or not proven; prints `bitte tools/browser_login.py ausfuehren` |
+| `3` | Session absent/lost/unproven, challenge or unexpected origin/path; login guidance only for actual login/session evidence |
 | `4` | Observed window position is not safely off-screen |
 
 A runtime failure replaces a prior map with sanitized failure metadata if the
@@ -129,20 +160,29 @@ always check the exit code and timestamp before using any existing artifact.
   visible or that the form could be filled safely. No field-source or read-back
   claims for B1–B3 are made. `docs/sprint3-field-sources.md` remains the corrected
   source table for those cards.
-- Browser redirects and site JavaScript still run during the two authorized
+- Browser redirects and site JavaScript still run during the authorized
   navigations. B0 itself makes no click, fill, type, press, focus or submit calls
-  and does not advance a creation workflow.
+  and does not operate any form controls.
 - No real eBay map or screenshot was generated during implementation. The driver
   still needs to establish session evidence, actual on-host window coordinates,
   the observed navigation boundary and exact German candidate labels.
 
 Tests use fake pages/contexts and temporary directories, with no real browser or
-network. The fake page raises on `click`, `fill`, `type`, `press` and
-`bring_to_front`. Coverage includes session decisions, JSON shape, query removal,
-off-screen checks, lost sessions, routing, shared launch options, manual-close
-lifecycle, context cleanup and sanitized failure artifacts. The initial empty
-spike produced 22 failing tests. Both tested single-line mutants were killed:
-inserting `page.click("button")`, and changing the logged-out `return 3` to
-`return 0`. The uncommitted `_report.md` contains RED output, mutant output and
-the complete `python -m pytest -q` result. `_heartbeat.txt` and router partial
-reports are also ignored and not committed.
+network. The fake page raises on `click`, `fill`, `type`, `press`, `focus`,
+`submit`, `dispatchEvent` and `bring_to_front`; its screenshot method requires
+`full_page=False`. A separate test rejects DOM click/submit/focus/dispatchEvent
+operations and `.value` access inside `SNAPSHOT_SCRIPT`, while allowing metadata
+selectors such as `input[type="submit"]`. Coverage includes session decisions,
+splashui at both stages, allowlisted landings, ordered probes and first-form
+stops, early failure at every candidate position, the three-probe cap,
+per-visit labels, JSON shape, query removal, off-screen checks, lost sessions,
+routing, shared launch options, manual-close lifecycle, context cleanup and
+sanitized failure artifacts.
+
+The follow-up regressions first produced 11 failures for challenge/landing
+guards and 27 failures for the candidate stage. Both review-surviving mutants
+now fail: inserting a DOM `.click()` inside `SNAPSHOT_SCRIPT`, and changing the
+screenshot to `full_page=True`. Mutations were restored before committing.
+The uncommitted `_report.md` contains RED output, mutant output and the complete
+`python -m pytest -q` result. `_heartbeat.txt` and router partial reports are
+also ignored and not committed.
