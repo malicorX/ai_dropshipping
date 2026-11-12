@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 try:
     from .browser_common import REPO_ROOT, browser_gate_errors, launch_context, playwright
@@ -79,7 +79,8 @@ def url_path(url: str) -> str:
 def blocked_page_reason(url: str, evidence: dict) -> str | None:
     parsed = urlsplit(url)
     host = parsed.hostname or ""
-    if host.startswith("signin.") or re.search(r"/(?:signin|login)(?:/|$)", parsed.path, re.I):
+    signin_query = any(key.casefold() in {"signin", "login"} for key, _ in parse_qsl(parsed.query, keep_blank_values=True))
+    if host.startswith("signin.") or re.search(r"/(?:signin|login)(?:/|$)", parsed.path, re.I) or signin_query:
         return "signin_redirect"
     if parsed.scheme != "https" or host not in {"www.ebay.de", "ebay.de"}:
         return "unexpected_origin"
@@ -127,8 +128,9 @@ def listing_form_observed(fields: list[dict]) -> bool:
 def build_form_map(url: str, evidence: dict, session: dict) -> dict:
     labels = evidence["buttons"] + evidence["links"]
     candidates = list(dict.fromkeys(label for label in labels
-        if "vorschau" in label.casefold()
-        or ("entwurf" in label.casefold() and "speicher" in label.casefold())))
+        if ("vorschau" in label.casefold()
+            or ("entwurf" in label.casefold() and "speicher" in label.casefold()))
+        and not re.search(r"einstellen|veröffentlichen|publish|submit|aktivieren", label, re.I)))
     found = listing_form_observed(evidence["fields"])
     return {
         "schema_version": 1,
@@ -155,6 +157,16 @@ def write_map(data_dir: Path, report: dict) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "b0_form_map.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_failure_map(data_dir: Path, reason: str, error_type: str | None = None) -> None:
+    """A failed CLI attempt must not leave a previous successful map current."""
+    report = build_form_map("/", {"buttons": [], "links": [], "fields": []},
+                            {"status": "NOT_PROVEN", "reason": reason, "url_path": None})
+    report.update(url_path=None, stop_reason=reason)
+    if error_type:
+        report["error_type"] = error_type
+    write_map(data_dir, report)
 
 
 def run_spike(page, data_dir: Path) -> int:
@@ -220,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             print(error, file=sys.stderr)
         return 2
     try:
+        write_failure_map(REPO_ROOT / "data", "run_started")
         with playwright() as runtime:
             context = launch_context(runtime, REPO_ROOT)
             try:
@@ -229,6 +242,10 @@ def main(argv: list[str] | None = None) -> int:
                 context.close()
     except Exception as exc:
         # Browser exception messages can contain URLs/tokens. Log the class only.
+        try:
+            write_failure_map(REPO_ROOT / "data", "runtime_error", type(exc).__name__)
+        except OSError:
+            print("Could not write failure map; disregard any earlier map.", file=sys.stderr)
         print(f"B0 stopped: {type(exc).__name__}; no retry. Close the login window before running the spike.", file=sys.stderr)
         return 1
 

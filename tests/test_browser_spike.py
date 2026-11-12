@@ -59,6 +59,7 @@ class FakePage:
     ("https://www.ebay.de/sh/ovw?token=secret", snapshot(heading="Seller Hub"), "LOGGED_IN"),
     ("https://signin.ebay.de/ws/eBayISAPI.dll?SignIn&token=secret", snapshot(), "LOGGED_OUT"),
     ("https://www.ebay.de/signin/", snapshot(), "LOGGED_OUT"),
+    ("https://www.ebay.de/ws/eBayISAPI.dll?SignIn&token=secret", snapshot(), "LOGGED_OUT"),
     ("https://www.ebay.de/sh/ovw", snapshot(password=True), "LOGGED_OUT"),
     ("https://www.ebay.de/sh/ovw", snapshot(challenge=True), "LOGGED_OUT"),
     ("https://www.ebay.de/sh/ovw", snapshot(heading=""), "LOGGED_OUT"),
@@ -191,3 +192,61 @@ def test_gate_blocks_browser_launch(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(spike, "playwright", forbidden)
     assert spike.main([]) == 2
     assert "D1 denied" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("operation", ["goto", "evaluate", "screenshot"])
+def test_runtime_error_replaces_stale_success_and_closes_context(tmp_path, monkeypatch, capsys, operation):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "b0_form_map.json").write_text('{"stop_reason":"old_success"}', encoding="utf-8")
+    page = FakePage()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("https://www.ebay.de/?token=secret-exception-content")
+
+    setattr(page, operation, fail)
+
+    class Context:
+        pages = [page]
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    context = Context()
+
+    class Runtime:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(spike, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(spike, "browser_gate_errors", lambda root: [])
+    monkeypatch.setattr(spike, "playwright", Runtime)
+    monkeypatch.setattr(spike, "launch_context", lambda runtime, root: context)
+    assert spike.main([]) == 1
+    assert context.closed
+    raw = (data / "b0_form_map.json").read_text(encoding="utf-8")
+    report = json.loads(raw)
+    assert report["stop_reason"] == "runtime_error"
+    assert report["error_type"] == "RuntimeError"
+    assert report["click_allowlist_candidates"] == []
+    assert "old_success" not in raw
+    assert "secret-exception-content" not in raw + capsys.readouterr().err
+
+
+def test_off_screen_checked_again_on_sell_page(tmp_path):
+    page = FakePage(sell=snapshot(x=100, y=100))
+    assert spike.run_spike(page, tmp_path) == 4
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "window_not_off_screen"
+    assert not page.shots
+
+
+def test_candidate_filter_excludes_submit_wording(tmp_path):
+    page = FakePage(sell=snapshot(buttons=["Vorschau und Angebot einstellen", "Entwurf speichern und veröffentlichen"]))
+    assert spike.run_spike(page, tmp_path) == 0
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["click_allowlist_candidates"] == []
