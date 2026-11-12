@@ -18,6 +18,7 @@ except ImportError:
 
 SELLER_HUB_URL = "https://www.ebay.de/sh/ovw"
 SELL_ENTRY_URL = "https://www.ebay.de/sl/sell"
+SELL_ALLOWED_PATHS = frozenset({"/sl/prelist/suggest", "/lstng", "/sl/sell"})
 LOGIN_MESSAGE = "bitte tools/browser_login.py ausfuehren"
 EXPECTED_LABELS = ["Vorschau", "Entwurf speichern"]
 
@@ -79,16 +80,25 @@ def url_path(url: str) -> str:
 def blocked_page_reason(url: str, evidence: dict) -> str | None:
     parsed = urlsplit(url)
     host = parsed.hostname or ""
+    # Splash pages can have no challenge DOM markers, or also show login UI.
+    # The challenge must win so the operator is not told simply to log in.
+    if re.search(r"/splashui(?:/|$)", parsed.path, re.I) or evidence.get("challenge"):
+        return "challenge_observed"
     signin_query = any(key.casefold() in {"signin", "login"} for key, _ in parse_qsl(parsed.query, keep_blank_values=True))
     if host.startswith("signin.") or re.search(r"/(?:signin|login)(?:/|$)", parsed.path, re.I) or signin_query:
         return "signin_redirect"
     if parsed.scheme != "https" or host not in {"www.ebay.de", "ebay.de"}:
         return "unexpected_origin"
-    if evidence.get("challenge"):
-        return "challenge_observed"
     if evidence.get("has_password"):
         return "login_form_observed"
     return None
+
+
+def print_session_stop(reason: str) -> None:
+    if reason in {"signin_redirect", "login_form_observed", "session_not_proven"}:
+        print(f"LOGGED_OUT ({reason}): {LOGIN_MESSAGE}")
+    else:
+        print(f"B0 stopped: {reason}; no further navigation.")
 
 
 def decide_session(url: str, evidence: dict) -> tuple[str, str]:
@@ -181,7 +191,7 @@ def run_spike(page, data_dir: Path) -> int:
     if status == "LOGGED_OUT":
         report.update(stop_reason=reason, click_allowlist_candidates=[], form_detected=False)
         write_map(data_dir, report)
-        print(f"LOGGED_OUT ({reason}): {LOGIN_MESSAGE}")
+        print_session_stop(reason)
         return 3
     if not report["window"]["off_screen"]:
         report.update(stop_reason="window_not_off_screen", click_allowlist_candidates=[])
@@ -196,12 +206,14 @@ def run_spike(page, data_dir: Path) -> int:
     report["navigation"] = navigation + [{"stage": "sell_entry", "url_path": url_path(page.url),
                                           "window": window_evidence(evidence)}]
     blocked = blocked_page_reason(page.url, evidence)
+    if not blocked and url_path(page.url).rstrip("/") not in SELL_ALLOWED_PATHS:
+        blocked = "unexpected_sell_path"
     if blocked:
         report.update(stop_reason=blocked, click_allowlist_candidates=[], form_detected=False)
         report["session"] = {"status": "LOGGED_OUT", "reason": blocked,
                              "url_path": url_path(page.url)}
         write_map(data_dir, report)
-        print(f"LOGGED_OUT ({blocked}): {LOGIN_MESSAGE}")
+        print_session_stop(blocked)
         return 3
     if not report["window"]["off_screen"]:
         report.update(stop_reason="window_not_off_screen", click_allowlist_candidates=[])

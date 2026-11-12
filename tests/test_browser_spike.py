@@ -3,6 +3,7 @@
 import copy
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -45,6 +46,7 @@ class FakePage:
         return copy.deepcopy(self.current)
 
     def screenshot(self, *, path, **kwargs):
+        assert kwargs.get("full_page") is False, "B0 must capture only the viewport"
         self.shots.append(path)
         Path(path).write_bytes(b"fake screenshot")
 
@@ -250,3 +252,54 @@ def test_candidate_filter_excludes_submit_wording(tmp_path):
     assert spike.run_spike(page, tmp_path) == 0
     report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
     assert report["click_allowlist_candidates"] == []
+
+
+@pytest.mark.parametrize("stage", ["hub", "sell"])
+@pytest.mark.parametrize("path", ["/splashui/challenge", "/splashui/", "/foo/splashui/check"])
+def test_splashui_is_a_challenge_without_dom_markers(tmp_path, capsys, stage, path):
+    page = FakePage(**{f"{stage}_url": f"https://www.ebay.de{path}?token=private"})
+    assert spike.run_spike(page, tmp_path) == 3
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "challenge_observed"
+    assert report["session"]["reason"] == "challenge_observed"
+    assert report["click_allowlist_candidates"] == []
+    assert report["form_detected"] is False
+    assert len(page.navigations) == (1 if stage == "hub" else 2)
+    assert not page.shots
+    out = capsys.readouterr().out
+    assert "challenge_observed" in out
+    assert spike.LOGIN_MESSAGE not in out
+    assert "private" not in out
+
+
+def test_challenge_takes_precedence_over_login_evidence():
+    assert spike.blocked_page_reason(
+        "https://www.ebay.de/splashui/check?SignIn", snapshot(password=True)
+    ) == "challenge_observed"
+
+
+@pytest.mark.parametrize("path", ["/", "/sh/ovw", "/sl/sell/unknown", "/lstng/unknown"])
+def test_sell_redirect_must_land_on_allowlisted_path(tmp_path, capsys, path):
+    page = FakePage(sell_url=f"https://www.ebay.de{path}", sell=snapshot(
+        buttons=["Vorschau"], fields=[
+            {"label": "Titel", "type": "text", "required": True},
+            {"label": "Preis", "type": "number", "required": True},
+        ]))
+    assert spike.run_spike(page, tmp_path) == 3
+    report = json.loads((tmp_path / "b0_form_map.json").read_text(encoding="utf-8"))
+    assert report["stop_reason"] == "unexpected_sell_path"
+    assert report["form_detected"] is False
+    assert report["click_allowlist_candidates"] == []
+    assert not page.shots
+    assert spike.LOGIN_MESSAGE not in capsys.readouterr().out
+
+
+def test_snapshot_script_has_no_mutating_dom_operations_or_field_values():
+    # Selector strings such as input[type="submit"] are legitimate metadata.
+    # Reject calls/property access instead, including bracket notation.
+    forbidden = (
+        r"\b(?:click|submit|focus|dispatchEvent)\s*\("
+        r"|\.\s*(?:click|submit|focus|dispatchEvent|value)\b"
+        r"|\[\s*['\"](?:click|submit|focus|dispatchEvent|value)['\"]\s*\]"
+    )
+    assert not re.search(forbidden, spike.SNAPSHOT_SCRIPT), "Snapshot must only read DOM metadata"
