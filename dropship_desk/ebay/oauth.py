@@ -333,6 +333,14 @@ def clear_application_token_cache() -> None:
     _app_token_cache["env"] = ""
 
 
+def cached_application_token(env: str) -> str:
+    """An already issued Taxonomy token, if usable without an OAuth POST."""
+    expires_at = float(_app_token_cache.get("expires_at") or 0.0)
+    if _app_token_cache.get("env") == env and time.time() < expires_at - 60:
+        return str(_app_token_cache.get("token") or "")
+    return ""
+
+
 def application_token(*, env: str | None = None) -> str:
     """Client-credentials token for Taxonomy (category suggestions)."""
     target = (
@@ -342,9 +350,8 @@ def application_token(*, env: str | None = None) -> str:
     )
     with config.ebay_operation(target) as request_env:
         now = time.time()
-        cached = str(_app_token_cache.get("token") or "")
-        expires_at = float(_app_token_cache.get("expires_at") or 0)
-        if cached and _app_token_cache.get("env") == request_env and now < expires_at - 60:
+        cached = cached_application_token(request_env)
+        if cached:
             return cached
         url = f"{config.ebay_api_base(request_env)}/identity/v1/oauth2/token"
         headers = {

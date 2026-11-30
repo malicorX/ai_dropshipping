@@ -132,6 +132,7 @@ def resolve_aspects(
     *,
     category_name: str = "",
     fill_placeholders: bool = False,
+    evidence_only: bool = False,
 ) -> tuple[dict[str, list[str]], list[str]]:
     """Return (aspects, problems); problems are required aspects without proof."""
     overrides = overrides or {}
@@ -150,7 +151,11 @@ def resolve_aspects(
         constraint = aspect.get("aspectConstraint") or {}
         is_brand = "marke" in low or low == "brand"
         is_mpn = "herstellernummer" in low or low in ("mpn", "manufacturer part number")
-        if not (constraint.get("aspectRequired") or is_brand or is_mpn):
+        if evidence_only:
+            # A different field containing "Marke" is not evidence of a brand.
+            is_brand = low in ("marke", "brand")
+            is_mpn = low in ("herstellernummer", "mpn", "manufacturer part number")
+        elif not (constraint.get("aspectRequired") or is_brand or is_mpn):
             continue
         allowed = _allowed(aspect)
         selection_only = str(constraint.get("aspectMode") or "") == "SELECTION_ONLY"
@@ -158,16 +163,19 @@ def resolve_aspects(
 
         if low in manual:
             raw = manual[low]
-            value = str(raw[0] if isinstance(raw, list) and raw else raw).strip()
+            if isinstance(raw, list):
+                raw = next(iter(raw), "")
+            value = str(raw or "").strip()
         elif is_brand:
             value = specs.get("marke") or specs.get("brand") or specs.get("hersteller") or ""
-            value = value or "Markenlos"
+            if not value and not evidence_only:
+                value = "Markenlos"
         elif is_mpn:
             value = (
                 specs.get("herstellernummer")
                 or specs.get("modellnummer")
                 or specs.get("teilenummer")
-                or "Nicht zutreffend"
+                or ("" if evidence_only else "Nicht zutreffend")
             )
         elif low in _DIMENSIONS:
             label = _DIMENSIONS[low]
@@ -204,7 +212,7 @@ def resolve_aspects(
         if (
             selection_only
             and allowed
-            and not (is_brand or is_mpn)
+            and (evidence_only or not (is_brand or is_mpn))
             and not _match_allowed(value, allowed)
         ):
             problems.append(f"{name}: '{value}' ist kein erlaubter eBay-Wert")

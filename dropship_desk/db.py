@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
@@ -140,7 +140,17 @@ def set_margin_settings(settings: MarginSettings) -> MarginSettings:
     return settings
 
 
-def get_candidate_by_asin(asin: str) -> dict[str, Any] | None:
+def get_candidate_by_asin(asin: str, *, read_only: bool = False) -> dict[str, Any] | None:
+    if read_only:
+        # An export must not initialize, deduplicate or migrate the source DB.
+        if not config.DB_PATH.is_file():
+            return None
+        uri = config.DB_PATH.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM candidates WHERE asin = ? ORDER BY id DESC LIMIT 1",
+                               (asin.strip().upper(),)).fetchone()
+            return _row_to_dict(row) if row else None
     init_db()
     with connect() as conn:
         row = conn.execute(

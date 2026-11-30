@@ -7,6 +7,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -21,8 +22,23 @@ MAX_IMAGES = 12
 MAX_EDGE_PX = 1600
 
 
-def collect_image_urls(asin: str, draft: dict[str, Any]) -> list[str]:
+def collect_image_urls(
+    asin: str, draft: dict[str, Any], *, existing_only: bool = False,
+    hosted_urls: list[str] | None = None,
+) -> list[str]:
     """eBay-hosted URLs of our own re-encoded copies; never Amazon links."""
+    if existing_only:
+        urls = []
+        for url in hosted_urls or []:
+            if not isinstance(url, str):
+                continue
+            parts = urlsplit(url)
+            if (parts.scheme == "https" and parts.hostname
+                    and parts.hostname.endswith(".ebayimg.com") and parts.path.strip("/")
+                    and not parts.username and not parts.password and "|" not in url
+                    and not any(ch.isspace() for ch in url) and url not in urls):
+                urls.append(url)
+        return urls[:MAX_IMAGES]
     uploaded = upload_local_images(asin)
     if not uploaded:
         raise RuntimeError(
