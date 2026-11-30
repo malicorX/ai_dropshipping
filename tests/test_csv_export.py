@@ -230,3 +230,41 @@ def test_cli_accepts_asin_link_and_refuses_unsupported_draft(batch, monkeypatch,
         csv_export.main(["--draft", "B000000001"])
     assert exit_info.value.code == 2
     assert "Create-Drafts" in capsys.readouterr().err
+
+
+def test_color_of_one_component_cannot_fill_another(batch):
+    items, responses, http, _ = batch
+    asin = "B000000001"
+    items[asin]["offer"]["specs"] = {"Außenfarbe": "Rot", "Futterfarbe": None}
+    items[asin]["offer"]["bullets"] = ["Grifffarbe: Blau"]
+    colors = [{"localizedValue": "Rot"}, {"localizedValue": "Blau"}]
+    responses["get_item_aspects_for_category"] = {"aspects": [
+        {**aspect(name, required), "aspectValues": colors} for name, required in
+        [("Außenfarbe", True), ("Futterfarbe", True), ("Grifffarbe", False)]
+    ]}
+    result = csv_export.export_rows(parse_upload_text(asin), http=http)
+    assert result["written"] == 0
+    check = json.loads(Path(result["report"]).read_text(encoding="utf-8"))["items"][0]
+    assert check["missing"] == ["*C:Futterfarbe"]
+    assert {"*C:Außenfarbe", "C:Grifffarbe"} <= set(check["filled"])
+
+
+def test_unnamed_optional_aspect_is_omitted_and_reported(batch):
+    _, responses, http, _ = batch
+    responses["get_item_aspects_for_category"] = {"aspects": [aspect("Marke", True), aspect("")]}
+    result = csv_export.export_rows(parse_upload_text("B000000001"), http=http)
+    assert result["written"] == 1
+    row = read_category(result["files"][0])[0]
+    assert "C:" not in row and row["*C:Marke"] == "Test"
+    check = json.loads(Path(result["report"]).read_text(encoding="utf-8"))["items"][0]
+    assert any("unnamed" in detail for detail in check["unmapped"])
+
+
+def test_unreadable_account_cache_yields_a_check_report(batch, tmp_path):
+    _, _, http, _ = batch
+    (tmp_path / "ebay_account_production.json").write_text("[]")
+    result = csv_export.export_rows(parse_upload_text("B000000001"), http=http)
+    assert result["files"] == []
+    check = json.loads(Path(result["report"]).read_text(encoding="utf-8"))["items"][0]
+    assert "ShippingProfileName" in check["missing"]
+    assert check["category"] == "123"

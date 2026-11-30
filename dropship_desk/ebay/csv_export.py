@@ -65,12 +65,14 @@ SUFFIX = [
 def category_header(definitions: list[dict[str, Any]]) -> list[str]:
     columns = []
     for definition in definitions:
-        name = definition["localizedAspectName"].strip()
-        if not name:
-            raise ValueError("Taxonomy returned an unnamed aspect")
-        required = definition["aspectConstraint"]["aspectRequired"]
+        name = str(definition.get("localizedAspectName") or "").strip()
+        required = (definition.get("aspectConstraint") or {}).get("aspectRequired")
         if not isinstance(required, bool):
-            raise ValueError(f"Taxonomy required flag unavailable for {name}")
+            raise ValueError(f"Taxonomy required flag unavailable for {name or 'unnamed aspect'}")
+        if not name:
+            if required:
+                raise ValueError("Taxonomy returned an unnamed required aspect")
+            continue
         columns.append(("*C:" if required else "C:") + name)
     return [*PREFIX, *columns, *SUFFIX]
 
@@ -115,12 +117,21 @@ POLICIES = {
 
 
 def _account_fields(http) -> tuple[dict[str, str], list[str]]:
-    account = account_setup.load_account_cache("production")
     fields, issues = {}, []
+    try:
+        account = account_setup.load_account_cache("production")
+    except (OSError, ValueError):
+        account = {}
+    if not isinstance(account, dict):
+        account = {}
+        issues.append("Unreadable production account configuration")
 
     def lookup(path):
         try:
-            return http("GET", path) or {}
+            result = http("GET", path)
+            if not isinstance(result, dict):
+                raise ValueError("Unreadable eBay account or location response")
+            return result
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             issues.append(str(exc))
             return {}
@@ -135,9 +146,9 @@ def _account_fields(http) -> tuple[dict[str, str], list[str]]:
             continue
         fields[column] = str(policy.get("name") or "").strip()
         if kind == "fulfillment":
-            time = policy.get("handlingTime") or {}
-            days = time.get("value")
-            if time.get("unit") == "DAY" and type(days) is int and days >= 0:
+            handling = policy.get("handlingTime") or {}
+            days = handling.get("value")
+            if handling.get("unit") == "DAY" and type(days) is int and days >= 0:
                 fields["*DispatchTimeMax"] = str(days)
         if kind == "return" and isinstance(policy.get("returnsAccepted"), bool):
             fields["*ReturnsAcceptedOption"] = "ReturnsAccepted" if policy["returnsAccepted"] else "ReturnsNotAccepted"
@@ -147,12 +158,13 @@ def _account_fields(http) -> tuple[dict[str, str], list[str]]:
         address = (location.get("location") or {}).get("address") or {}
         # Old setup could create an invented Berlin address. It is not seller
         # evidence even when the Inventory API echoes it (Sprint 3 field sources).
-        legacy = (address.get("city", "").casefold() == "berlin" and
-                  address.get("addressLine1", "").casefold().replace("ß", "ss") == "invalidenstrasse 1")
+        city = str(address.get("city") or "").strip()
+        street = str(address.get("addressLine1") or "").strip()
+        legacy = city.casefold() == "berlin" and street.casefold() == "invalidenstrasse 1"
         if legacy:
             issues.append("The configured location is the legacy example address")
         elif address.get("country") == "DE":
-            fields["*Location"] = str(address.get("city") or "").strip()
+            fields["*Location"] = city
     return fields, list(dict.fromkeys(issues))
 
 
@@ -197,6 +209,8 @@ def _check_item(row, seller, seller_issues, http):
     offer = candidate.get("offer") or {}
     fields = {**seller, **_draft_fields(asin, candidate, draft)}
     issues = list(seller_issues)
+    schema_gaps = []
+    unnamed_optional = []
     header = category_header([])
     if not candidate:
         issues.append("No saved evaluation for this ASIN")
@@ -223,8 +237,18 @@ def _check_item(row, seller, seller_issues, http):
             category = specifics["category_id"]
             if not re.fullmatch(r"[0-9]+", category):
                 raise ValueError("Invalid taxonomy category ID")
-            header = category_header(specifics["definitions"])
             fields["*Category"] = category
+            definitions = specifics["definitions"]
+            unnamed_optional = [
+                f"Taxonomy aspect {index} (unnamed)"
+                for index, definition in enumerate(definitions, start=1)
+                if not str(definition.get("localizedAspectName") or "").strip()
+                and (definition.get("aspectConstraint") or {}).get("aspectRequired") is False
+            ]
+            try:
+                header = category_header(definitions)
+            except ValueError as exc:
+                schema_gaps.append(str(exc))
             for col in header:
                 if col.startswith(("*C:", "C:")):
                     values = specifics["aspects"].get(col.split(":", 1)[1], [])
@@ -234,7 +258,9 @@ def _check_item(row, seller, seller_issues, http):
     filled = [col for col in header if fields.get(col)]
     missing = [col for col in header if not fields.get(col)
                and (col.startswith("*") or col == "PicURL" or col in POLICIES.values())]
+    missing.extend(schema_gaps)
     unmapped = [col for col in header if col.startswith("C:") and col not in filled]
+    unmapped.extend(unnamed_optional)
     reasons = list(issues)
     if missing:
         reasons.append("Missing required fields: " + ", ".join(missing))
