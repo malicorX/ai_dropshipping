@@ -47,7 +47,7 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     def no_network(*args, **kwargs):
         pytest.fail("unexpected real network or picture upload")
-    monkeypatch.setattr(httpx.Client, "send", no_network)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
     from dropship_desk.ebay import pictures
     monkeypatch.setattr(pictures, "upload_local_images", no_network)
     account = {"merchant_location_key": "warehouse", "fulfillment_policy_id": "12",
@@ -195,3 +195,38 @@ def test_production_transport_only_dispatches_authenticated_gets(tmp_path, monke
     with pytest.raises(RuntimeError, match="production access token"):
         csv_export.production_get("GET", path)
     assert len(requests) == 1
+
+
+def test_csv_endpoint_reads_default_and_selected_list_with_writes_disabled(batch, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from dropship_desk import api
+
+    _, _, http, _ = batch
+    monkeypatch.setattr(csv_export, "production_get", http)
+    monkeypatch.setenv("UPLOAD_ITEMS_FILE", str(tmp_path / "upload_items.txt"))
+    (tmp_path / "upload_items.txt").write_text("B000000001")
+    (tmp_path / "selected.txt").write_text("https://www.amazon.de/dp/B000000003")
+    client = TestClient(api.create_app())
+    path = "/api/upload-items/csv-export"
+    for payload, filename in [({}, "category-123.csv"), ({"file": "selected.txt"}, "category-456.csv")]:
+        response = client.post(path, json=payload)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert (result["written"], result["skipped"]) == (1, 0)
+        assert Path(result["files"][0]).name == filename
+        assert Path(result["report"]).is_file()
+    assert client.post(path, json={"file": "../bad.txt"}).status_code == 400
+    (tmp_path / "upload_items.txt").unlink()
+    assert client.post(path, json={}).status_code == 404
+
+
+def test_cli_accepts_asin_link_and_refuses_unsupported_draft(batch, monkeypatch, capsys):
+    _, _, http, _ = batch
+    monkeypatch.setattr(csv_export, "production_get", http)
+    assert csv_export.main(["https://www.amazon.de/dp/B000000001"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert Path(result["files"][0]).is_file()
+    with pytest.raises(SystemExit) as exit_info:
+        csv_export.main(["--draft", "B000000001"])
+    assert exit_info.value.code == 2
+    assert "Create-Drafts" in capsys.readouterr().err

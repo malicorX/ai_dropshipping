@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import io
 import json
@@ -20,11 +21,14 @@ import httpx
 from dropship_desk import config
 from dropship_desk.db import get_candidate_by_asin
 from dropship_desk.ebay import account_setup, listing, oauth, pictures, taxonomy
-from dropship_desk.upload_items import UploadRow, normalize_asin
+from dropship_desk.upload_items import (
+    UploadRow, normalize_asin, parse_upload_text, read_upload_file, resolve_upload_file,
+)
 
 # New listing action specified by the operator. The category template supplies
 # no Create-Drafts action, so a request for a draft must never fall back to Add.
 CSV_ACTION = "Add"
+DRAFT_UNVERIFIED = "Create-Drafts action is unspecified in the supplied eBay.de category template"
 CSV_CONDITION_NEW = "1000"
 CSV_QUANTITY = "1"  # Operator rule, docs/sprint3-field-sources.md.
 ACTION_COLUMN = "*Action(SiteID=Germany|Country=DE|Currency=EUR|Version=1193|CC=UTF-8)"
@@ -245,7 +249,7 @@ def export_rows(rows: list[UploadRow], *, http=None, output_root: Path | None = 
                 draft: bool = False) -> dict:
     """Check queued ASINs, then atomically expose the files and their report."""
     if draft:
-        raise ValueError("Create-Drafts action is unspecified in the supplied eBay.de category template")
+        raise ValueError(DRAFT_UNVERIFIED)
     requester = http or production_get
     groups: dict[str, list[dict[str, str]]] = {}
     headers: dict[str, list[str]] = {}
@@ -299,3 +303,27 @@ def export_rows(rows: list[UploadRow], *, http=None, output_root: Path | None = 
             staging.rename(dest)
     return {"files": [str(dest / name) for name in files], "report": str(dest / "report.json"),
             "written": written, "skipped": report["skipped"]}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("items", nargs="*", help="Amazon.de links or ASINs (default: upload_items.txt)")
+    parser.add_argument("--file", help="Select another .txt list in the Desk upload folder")
+    parser.add_argument("--output-dir", type=Path, help="Parent folder for timestamped exports")
+    parser.add_argument("--draft", action="store_true", help="Require a verified Create-Drafts action")
+    args = parser.parse_args(argv)
+    if args.draft:
+        parser.error(DRAFT_UNVERIFIED)
+    if args.items and args.file:
+        parser.error("Choose ASINs or an upload list")
+    try:
+        rows = parse_upload_text("\n".join(args.items)) if args.items else read_upload_file(resolve_upload_file(args.file))
+        result = export_rows(rows, output_root=args.output_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result["skipped"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

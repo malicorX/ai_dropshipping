@@ -1843,8 +1843,11 @@ function LivePlanPanel({
 
 const UPLOAD_FILE_STORAGE_KEY = "dropship.uploadFile";
 
+type CsvExportResult = { files: string[]; report: string; written: number; skipped: number };
+
 function UploadItemsPanel({ onError }: { onError: (msg: string) => void }) {
   const [preview, setPreview] = useState<UploadPreview | null>(null);
+  const [csvResult, setCsvResult] = useState<CsvExportResult | null>(null);
   const [status, setStatus] = useState<UploadStatus | null>(null);
   const [fileList, setFileList] = useState<UploadFiles | null>(null);
   const [selectedFile, setSelectedFile] = useState<string>(() => {
@@ -1928,6 +1931,7 @@ function UploadItemsPanel({ onError }: { onError: (msg: string) => void }) {
   }, [fileList, selectedFile, loadPreview]);
 
   function chooseFile(name: string) {
+    setCsvResult(null);
     setSelectedFile(name);
     try {
       window.localStorage.setItem(UPLOAD_FILE_STORAGE_KEY, name);
@@ -1989,6 +1993,24 @@ function UploadItemsPanel({ onError }: { onError: (msg: string) => void }) {
   const rows = selectedRun ? status?.rows ?? [] : preview?.rows ?? [];
   const counters = selectedRun ? status?.counters ?? {} : {};
   const durationStats = uploadDurationStats(rows, nowMs, running);
+
+  async function exportCsv() {
+    onError("");
+    setCsvResult(null);
+    setBusy(true);
+    setMsg("Checking listing data for CSV export…");
+    try {
+      setCsvResult(await api<CsvExportResult>("/api/upload-items/csv-export", {
+        method: "POST",
+        body: JSON.stringify({ file: selectedFile || undefined }),
+      }));
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMsg("");
+      setBusy(false);
+    }
+  }
 
   async function start(mode: "full" | "prepare") {
     onError("");
@@ -2094,6 +2116,9 @@ function UploadItemsPanel({ onError }: { onError: (msg: string) => void }) {
         <button type="button" onClick={() => void loadPreview()}>
           Preview
         </button>
+        <button type="button" disabled={anyRunning || busy} onClick={() => void exportCsv()}>
+          Modus B / CSV export
+        </button>
         {!production ? (
           <button
             type="button"
@@ -2127,8 +2152,18 @@ function UploadItemsPanel({ onError }: { onError: (msg: string) => void }) {
         ) : null}
         {msg ? <span className="muted">{msg}</span> : null}
       </div>
+      {csvResult && (
+        <div aria-live="polite">
+          <p>{csvResult.written} exported · {csvResult.skipped} skipped</p>
+          <ul>
+            {csvResult.files.map((file) => <li key={file}><code>{file}</code></li>)}
+            <li>Check report <code>{csvResult.report}</code></li>
+          </ul>
+        </div>
+      )}
       <p className="hint">
-        One click starts the run at once. Items already listed are marked 'haben wir schon' and
+        Modus B creates local files for manual upload to eBay.de Seller Hub using production account data.
+        Items already listed by the upload job are marked 'haben wir schon' and
         not uploaded again. "Only prepare" fetches, evaluates and drafts without any eBay call —
         publish later from the Prepared tab.
       </p>
