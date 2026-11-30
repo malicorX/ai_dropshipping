@@ -92,12 +92,9 @@ def production_get(method: str, path: str, *, params=None, token=None) -> dict:
     if method != "GET" or not path.startswith(("/commerce/taxonomy/v1/", "/sell/account/v1/",
                                                 "/sell/inventory/v1/")):
         raise ValueError("CSV export only supports eBay Taxonomy, Account and Inventory GETs")
-    bearer = oauth.cached_application_token("production") if path.startswith("/commerce/") else ""
-    if not bearer:
-        record = oauth.load_tokens_for("production")
-        if record.get("env") != "production" or not record.get("access_token"):
-            raise RuntimeError("No production access token available for read-only eBay lookups")
-        bearer = record["access_token"]
+    # Token refresh is an identity-service call, not a sell write; it is what the rest of the app does.
+    bearer = (oauth.application_token(env="production") if path.startswith("/commerce/")
+              else oauth.access_token(env="production"))
     headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json",
                "Accept-Language": "de-DE", "Content-Language": "de-DE"}
     response = httpx.get(config.ebay_api_base("production") + path, params=params,

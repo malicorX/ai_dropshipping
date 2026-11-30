@@ -173,9 +173,7 @@ def test_legacy_example_location_is_not_evidence(batch):
 
 def test_production_transport_only_dispatches_authenticated_gets(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(csv_export.oauth, "cached_application_token", lambda env: "")
-    token_file = tmp_path / "ebay_oauth_production.json"
-    token_file.write_text(json.dumps({"access_token": "unit-test", "env": "production"}))
+    monkeypatch.setattr(csv_export.oauth, "access_token", lambda env=None: "unit-test")
     requests = []
 
     def send(client, request, **kwargs):
@@ -191,8 +189,11 @@ def test_production_transport_only_dispatches_authenticated_gets(tmp_path, monke
         with pytest.raises(ValueError):
             csv_export.production_get(method, path)
     assert csv_export.production_get("GET", path) == {"name": "Test"}
-    token_file.write_text(json.dumps({"access_token": "wrong-target", "env": "sandbox"}))
-    with pytest.raises(RuntimeError, match="production access token"):
+    def mismatch(env=None):
+        raise RuntimeError("LIVE_WRITE_BLOCKED: token env mismatch")
+
+    monkeypatch.setattr(csv_export.oauth, "access_token", mismatch)
+    with pytest.raises(RuntimeError, match="token env mismatch"):
         csv_export.production_get("GET", path)
     assert len(requests) == 1
 
