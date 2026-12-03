@@ -1,4 +1,11 @@
-"""Generate category-specific eBay.de Seller Hub files for manual upload."""
+"""Generate category-specific eBay.de Seller Hub files for manual upload.
+
+Works without eBay API access. Everything comes from local files in DATA_DIR:
+  ebay_templates/*.csv                Seller Hub category templates (one per category)
+  ebay_templates/seller.json          seller values keyed by CSV column name
+  products/<ASIN>/ebay_production.json  stored category (or the operator override file)
+  products/<ASIN>/hosted_images.json    list of public https picture URLs
+"""
 
 from __future__ import annotations
 
@@ -14,13 +21,11 @@ from datetime import datetime, timezone
 from decimal import InvalidOperation
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
-
-import httpx
 
 from dropship_desk import config
 from dropship_desk.db import get_candidate_by_asin
-from dropship_desk.ebay import account_setup, listing, oauth, pictures, taxonomy
+from dropship_desk.ebay import aspects as aspects_mod
+from dropship_desk.ebay import listing
 from dropship_desk.upload_items import (
     UploadRow, normalize_asin, parse_upload_text, read_upload_file, resolve_upload_file,
 )
@@ -62,21 +67,6 @@ SUFFIX = [
 ]
 
 
-def category_header(definitions: list[dict[str, Any]]) -> list[str]:
-    columns = []
-    for definition in definitions:
-        name = str(definition.get("localizedAspectName") or "").strip()
-        required = (definition.get("aspectConstraint") or {}).get("aspectRequired")
-        if not isinstance(required, bool):
-            raise ValueError(f"Taxonomy required flag unavailable for {name or 'unnamed aspect'}")
-        if not name:
-            if required:
-                raise ValueError("Taxonomy returned an unnamed required aspect")
-            continue
-        columns.append(("*C:" if required else "C:") + name)
-    return [*PREFIX, *columns, *SUFFIX]
-
-
 def csv_bytes(header: list[str], rows: list[dict[str, str]]) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, delimiter=";", lineterminator="\r\n")
@@ -87,82 +77,56 @@ def csv_bytes(header: list[str], rows: list[dict[str, str]]) -> bytes:
     return stream.getvalue().encode("utf-8-sig")
 
 
-def production_get(method: str, path: str, *, params=None, token=None) -> dict:
-    """Read eBay.de with existing credentials, independent of live write gates."""
-    if method != "GET" or not path.startswith(("/commerce/taxonomy/v1/", "/sell/account/v1/",
-                                                "/sell/inventory/v1/")):
-        raise ValueError("CSV export only supports eBay Taxonomy, Account and Inventory GETs")
-    # Token refresh is an identity-service call, not a sell write; it is what the rest of the app does.
-    bearer = (oauth.application_token(env="production") if path.startswith("/commerce/")
-              else oauth.access_token(env="production"))
-    headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json",
-               "Accept-Language": "de-DE", "Content-Language": "de-DE"}
-    response = httpx.get(config.ebay_api_base("production") + path, params=params,
-                         headers=headers, timeout=15, follow_redirects=False)
-    if response.status_code == 401:
-        raise RuntimeError("eBay GET returned HTTP 401. Renew the production access token in Settings.")
-    if response.status_code != 200:
-        raise RuntimeError(f"eBay GET {path} returned HTTP {response.status_code}")
-    return response.json()
+SELLER_COLUMNS = (
+    "*Location", "*DispatchTimeMax", "*ReturnsAcceptedOption",
+    "ShippingProfileName", "ReturnProfileName", "PaymentProfileName",
+)
+POLICY_COLUMNS = SELLER_COLUMNS[3:]
+# Without a template the category's own columns are unknown.
+BASE_HEADER = [*PREFIX, *SUFFIX]
 
 
-POLICIES = {
-    "fulfillment": "ShippingProfileName",
-    "return": "ReturnProfileName",
-    "payment": "PaymentProfileName",
-}
+def _read_json(path: Path, kind: type):
+    """Return an empty value for an absent file; refuse unreadable content."""
+    if not path.is_file():
+        return kind()
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, kind):
+        raise ValueError(f"{path.name} must contain a JSON {kind.__name__}")
+    return value
 
 
-def _account_fields(http) -> tuple[dict[str, str], list[str]]:
-    fields, issues = {}, []
+def template_dir() -> Path:
+    return config.DATA_DIR / "ebay_templates"
+
+
+def load_templates(folder: Path) -> dict[str, list[str]]:
+    """Map category ID to the column header of each downloaded Seller Hub template."""
+    templates: dict[str, list[str]] = {}
+    for path in sorted(folder.glob("*.csv")):
+        text = path.read_text(encoding="utf-8-sig")
+        category = re.search(r"For categoryId:\s*([0-9]+)", text)
+        rows = csv.reader(io.StringIO(text, newline=""), delimiter=";")
+        header = next((row for row in rows if row and row[0].startswith("*Action(")), None)
+        if not category or not header:
+            raise ValueError(f"{path.name} is not a readable eBay category template")
+        if header[0] != ACTION_COLUMN:
+            raise ValueError(f"{path.name} uses an unsupported action column: {header[0]}")
+        while header and not header[-1]:
+            header.pop()
+        if templates.get(category.group(1), header) != header:
+            raise ValueError(f"Two different templates for category {category.group(1)}")
+        templates[category.group(1)] = header
+    return templates
+
+
+def _seller_fields() -> tuple[dict[str, str], list[str]]:
     try:
-        account = account_setup.load_account_cache("production")
-    except (OSError, ValueError):
-        account = {}
-    if not isinstance(account, dict):
-        account = {}
-        issues.append("Unreadable production account configuration")
-
-    def lookup(path):
-        try:
-            result = http("GET", path)
-            if not isinstance(result, dict):
-                raise ValueError("Unreadable eBay account or location response")
-            return result
-        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-            issues.append(str(exc))
-            return {}
-
-    for kind, column in POLICIES.items():
-        policy_id = str(account.get(f"{kind}_policy_id") or "")
-        if not policy_id:
-            continue
-        policy = lookup(f"/sell/account/v1/{kind}_policy/{quote(policy_id, safe='')}")
-        if policy.get("marketplaceId", "EBAY_DE") != "EBAY_DE":
-            issues.append(f"{column} belongs to another marketplace")
-            continue
-        fields[column] = str(policy.get("name") or "").strip()
-        if kind == "fulfillment":
-            handling = policy.get("handlingTime") or {}
-            days = handling.get("value")
-            if handling.get("unit") == "DAY" and type(days) is int and days >= 0:
-                fields["*DispatchTimeMax"] = str(days)
-        if kind == "return" and isinstance(policy.get("returnsAccepted"), bool):
-            fields["*ReturnsAcceptedOption"] = "ReturnsAccepted" if policy["returnsAccepted"] else "ReturnsNotAccepted"
-    key = account.get("merchant_location_key")
-    if key:
-        location = lookup(f"/sell/inventory/v1/location/{quote(str(key), safe='')}")
-        address = (location.get("location") or {}).get("address") or {}
-        # Old setup could create an invented Berlin address. It is not seller
-        # evidence even when the Inventory API echoes it (Sprint 3 field sources).
-        city = str(address.get("city") or "").strip()
-        street = str(address.get("addressLine1") or "").strip()
-        legacy = city.casefold() == "berlin" and street.casefold() == "invalidenstrasse 1"
-        if legacy:
-            issues.append("The configured location is the legacy example address")
-        elif address.get("country") == "DE":
-            fields["*Location"] = city
-    return fields, list(dict.fromkeys(issues))
+        saved = _read_json(template_dir() / "seller.json", dict)
+    except (OSError, ValueError) as exc:
+        return {}, [f"Unreadable seller values: {exc}"]
+    return {column: str(saved[column]).strip() for column in SELLER_COLUMNS
+            if saved.get(column) is not None}, []
 
 
 def _draft_fields(asin: str, candidate: dict, draft: dict) -> dict[str, str]:
@@ -182,33 +146,30 @@ def _draft_fields(asin: str, candidate: dict, draft: dict) -> dict[str, str]:
     return fields
 
 
-def _picture_field(asin, draft, offer, http) -> str:
-    media = draft.get("media") or {}
-    urls = [*(media.get("source_urls") or []), *(offer.get("image_urls") or [])]
-    existing = pictures.collect_image_urls(asin, draft, existing_only=True, hosted_urls=urls)
-    if not existing:
-        # Staging saves only image_count locally. The existing inventory item
-        # carries the actual EPS URLs previously sent for this SKU.
-        item = http("GET", f"/sell/inventory/v1/inventory_item/{listing.sku_for_asin(asin)}") or {}
-        urls = (item.get("product") or {}).get("imageUrls") or []
-        existing = pictures.collect_image_urls(asin, draft, existing_only=True, hosted_urls=urls)
-    return "|".join(existing)
+def _picture_field(asin: str) -> str:
+    urls = _read_json(config.DATA_DIR / "products" / asin / "hosted_images.json", list)
+    for url in urls:
+        # Amazon's own picture URLs must never reach a listing.
+        if not isinstance(url, str) or not url.startswith("https://") or "amazon" in url.casefold() or "|" in url:
+            raise ValueError(f"Unusable hosted picture URL: {url}")
+    return "|".join(urls[:24])
 
 
-def _check_item(row, seller, seller_issues, http):
+def _stored_category(asin: str, overrides: dict) -> tuple[str, str]:
+    saved = _read_json(config.DATA_DIR / "products" / asin / "ebay_production.json", dict)
+    source = overrides if overrides.get("category_id") else saved
+    category = str(source.get("category_id") or "").strip()
+    return category, str(source.get("category_name") or "")
+
+
+def _check_item(row, seller, seller_issues, templates):
     asin = row.asin
     candidate = get_candidate_by_asin(asin, read_only=True) or {}
-    draft = candidate.get("listing_draft") or {}
-    if not draft:
-        artifact = config.DATA_DIR / "products" / asin / "listing_draft.json"
-        if artifact.is_file():
-            draft = json.loads(artifact.read_text(encoding="utf-8-sig"))
+    draft = candidate.get("listing_draft") or _read_json(
+        config.DATA_DIR / "products" / asin / "listing_draft.json", dict)
     offer = candidate.get("offer") or {}
     fields = {**seller, **_draft_fields(asin, candidate, draft)}
     issues = list(seller_issues)
-    schema_gaps = []
-    unnamed_optional = []
-    header = category_header([])
     if not candidate:
         issues.append("No saved evaluation for this ASIN")
     issues.extend(candidate.get("hard_reject_reasons") or [])
@@ -220,44 +181,34 @@ def _check_item(row, seller, seller_issues, http):
     if len(fields["*Title"]) > 80:
         issues.append("Draft title exceeds the 80-character eBay limit")
     try:
-        fields["PicURL"] = _picture_field(asin, draft, offer, http)
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        fields["PicURL"] = _picture_field(asin)
+    except (OSError, ValueError) as exc:
         issues.append(f"PicURL: {exc}")
-    if not fields.get("PicURL"):
-        issues.append("PicURL: no already-hosted eBay picture URLs verified")
-    if offer.get("title") or fields["*Title"]:
-        try:
-            specifics = taxonomy.verified_listing_specifics(
-                asin, offer.get("title") or candidate.get("title", ""), fields["*Title"],
-                offer, http=http, evidence_only=True,
-            )
-            category = specifics["category_id"]
-            if not re.fullmatch(r"[0-9]+", category):
-                raise ValueError("Invalid taxonomy category ID")
-            fields["*Category"] = category
-            definitions = specifics["definitions"]
-            unnamed_optional = [
-                f"Taxonomy aspect {index} (unnamed)"
-                for index, definition in enumerate(definitions, start=1)
-                if not str(definition.get("localizedAspectName") or "").strip()
-                and (definition.get("aspectConstraint") or {}).get("aspectRequired") is False
+    overrides = aspects_mod.load_overrides(asin)
+    category, category_name = _stored_category(asin, overrides)
+    header = BASE_HEADER
+    if not category:
+        issues.append("Category unknown: no stored category for this ASIN")
+    else:
+        fields["*Category"] = category
+        if category not in templates:
+            issues.append(f"No template for category {category} {category_name}".rstrip())
+        else:
+            header = templates[category]
+            definitions = [
+                {"localizedAspectName": col.split(":", 1)[1],
+                 "aspectConstraint": {"aspectRequired": col.startswith("*")}}
+                for col in header if col.startswith(("*C:", "C:"))
             ]
-            try:
-                header = category_header(definitions)
-            except ValueError as exc:
-                schema_gaps.append(str(exc))
+            values, _ = aspects_mod.resolve_aspects(
+                definitions, offer, overrides, category_name=category_name, evidence_only=True)
             for col in header:
                 if col.startswith(("*C:", "C:")):
-                    values = specifics["aspects"].get(col.split(":", 1)[1], [])
-                    fields[col] = "|".join(values)
-        except (httpx.HTTPError, RuntimeError, ValueError, KeyError) as exc:
-            issues.append(f"Taxonomy: {exc}")
+                    fields[col] = "|".join(values.get(col.split(":", 1)[1], []))
     filled = [col for col in header if fields.get(col)]
     missing = [col for col in header if not fields.get(col)
-               and (col.startswith("*") or col == "PicURL" or col in POLICIES.values())]
-    missing.extend(schema_gaps)
+               and (col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS)]
     unmapped = [col for col in header if col.startswith("C:") and col not in filled]
-    unmapped.extend(unnamed_optional)
     reasons = list(issues)
     if missing:
         reasons.append("Missing required fields: " + ", ".join(missing))
@@ -268,39 +219,34 @@ def _check_item(row, seller, seller_issues, http):
     }
 
 
-def export_rows(rows: list[UploadRow], *, http=None, output_root: Path | None = None,
+def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
                 draft: bool = False) -> dict:
     """Check queued ASINs, then atomically expose the files and their report."""
     if draft:
         raise ValueError(DRAFT_UNVERIFIED)
-    requester = http or production_get
+    templates = load_templates(template_dir())
+    seller, seller_issues = _seller_fields()
     groups: dict[str, list[dict[str, str]]] = {}
     headers: dict[str, list[str]] = {}
     checks = []
-    seller = None
     for row in rows:
         if row.state != "queued" or not normalize_asin(row.asin):
             checks.append({"line": row.line_no, "asin": row.asin, "category": None,
                            "filled": [], "missing": [], "unmapped": [],
                            "skipped_reason": row.reason or "Invalid ASIN"})
             continue
-        if seller is None:
-            seller = _account_fields(requester)
         try:
-            header, fields, check = _check_item(row, *seller, requester)
+            header, fields, check = _check_item(row, seller, seller_issues, templates)
         except (sqlite3.DatabaseError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
             checks.append({"line": row.line_no, "asin": row.asin, "category": None,
-                           "filled": [], "missing": [col for col in category_header([])
-                               if col.startswith("*") or col == "PicURL" or col in POLICIES.values()],
+                           "filled": [], "missing": [col for col in BASE_HEADER
+                               if col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS],
                            "unmapped": [], "skipped_reason": f"Unreadable listing evidence: {exc}"})
             continue
         checks.append(check)
         if check["skipped_reason"]:
             continue
         category = fields["*Category"]
-        if category in headers and headers[category] != header:
-            check["skipped_reason"] = "Taxonomy schema changed during the export"
-            continue
         headers[category] = header
         groups.setdefault(category, []).append(fields)
 
