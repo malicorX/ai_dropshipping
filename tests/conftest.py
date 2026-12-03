@@ -1,4 +1,11 @@
+import os
+import tempfile
+
 import pytest
+
+# Tests must never read or write the operator's data folder (a test once
+# overwrote data/ebay_account_production.json). Set before any app import.
+os.environ["DROPSHIP_DATA_DIR"] = tempfile.mkdtemp(prefix="dd-tests-")
 
 
 @pytest.fixture(autouse=True)
