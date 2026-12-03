@@ -59,15 +59,10 @@ def aspects_for_category(
 ) -> dict[str, list[str]]:
     requester = http or ebay_http.request
     token = ebay_oauth.application_token()
-    data = requester(
-        "GET",
-        f"/commerce/taxonomy/v1/category_tree/{tree_id}/get_item_aspects_for_category",
-        params={"category_id": category_id},
-        token=token,
-    ) or {}
+    definitions = _aspect_definitions(category_id, tree_id, requester, token)
     filled: dict[str, list[str]] = {}
     extras: dict[str, dict[str, Any]] = {}
-    for aspect in data.get("aspects") or []:
+    for aspect in definitions:
         name = str(aspect.get("localizedAspectName") or "").strip()
         if not name:
             continue
@@ -150,14 +145,28 @@ def pick_aspect_value(aspect: dict[str, Any]) -> str:
     return "Siehe Beschreibung"
 
 
-def _category_tree_id(*, http: HttpFn | None = None) -> str:
+def _aspect_definitions(
+    category_id: str, tree_id: str, requester: HttpFn, token: str, *, strict: bool = False
+) -> list[dict[str, Any]]:
+    data = requester(
+        "GET",
+        f"/commerce/taxonomy/v1/category_tree/{tree_id}/get_item_aspects_for_category",
+        params={"category_id": category_id},
+        token=token,
+    ) or {}
+    definitions = data.get("aspects")
+    if strict and not isinstance(definitions, list):
+        raise aspects_mod.AspectsUnverified(f"Missing taxonomy aspect definitions for category {category_id}")
+    return definitions or []
+
+
+def _category_tree_id(*, http: HttpFn | None = None, token: str | None = None) -> str:
     requester = http or ebay_http.request
-    token = ebay_oauth.application_token()
     data = requester(
         "GET",
         "/commerce/taxonomy/v1/get_default_category_tree_id",
         params={"marketplace_id": ebay_http.MARKETPLACE_ID},
-        token=token,
+        token=ebay_oauth.application_token() if token is None else token,
     ) or {}
     tree_id = str(data.get("categoryTreeId") or "")
     if not tree_id:
@@ -172,6 +181,7 @@ def verified_listing_specifics(
     offer: dict[str, Any],
     *,
     http: HttpFn | None = None,
+    evidence_only: bool = False,
 ) -> dict[str, Any]:
     """Category + item specifics proven from the Amazon page, or AspectsUnverified.
 
@@ -182,8 +192,12 @@ def verified_listing_specifics(
     """
     requester = http or ebay_http.request
     overrides = aspects_mod.load_overrides(asin)
-    tree_id = _category_tree_id(http=requester)
-    token = ebay_oauth.application_token()
+    # The CSV transport owns authentication. Fetching a fresh OAuth token or
+    # calling the model would issue a POST during a GET-only operation.
+    if evidence_only and http is None:
+        raise ValueError("An authenticated read-only transport is required")
+    token = "" if evidence_only else ebay_oauth.application_token()
+    tree_id = _category_tree_id(http=requester, token=token)
     override_cat = str(overrides.get("category_id") or "").strip()
     if override_cat:
         category = {
@@ -211,7 +225,7 @@ def verified_listing_specifics(
             if category:
                 break
             pool += [s for s in suggestions[:5] if s not in pool]
-        if not category and pool:
+        if not category and pool and not evidence_only:
             # No suggestion shares a word with the title: let the local model pick among
             # eBay's own suggestions, or reject all of them.
             paths = [
@@ -231,24 +245,25 @@ def verified_listing_specifics(
                 }
             seen = [str((s.get("category") or {}).get("categoryName") or "?") for s in pool[:5]]
         if not category or not category["category_id"]:
+            if evidence_only:
+                raise aspects_mod.AspectsUnverified("No taxonomy category matched the Amazon product title")
             raise aspects_mod.AspectsUnverified(
                 "CATEGORY_UNVERIFIED: no eBay category suggestion matches the product "
                 f"title (suggestions: {', '.join(seen) or 'none'}). Set category_id in "
                 f"data/products/{asin}/{aspects_mod.OVERRIDE_FILE} after checking it."
             )
-    data = requester(
-        "GET",
-        f"/commerce/taxonomy/v1/category_tree/{tree_id}/get_item_aspects_for_category",
-        params={"category_id": category["category_id"]},
-        token=token,
-    ) or {}
+    definitions = _aspect_definitions(category["category_id"], tree_id, requester, token, strict=evidence_only)
     filled, problems = aspects_mod.resolve_aspects(
-        data.get("aspects") or [],
+        definitions,
         offer,
         overrides,
         category_name=category.get("category_name", ""),
-        fill_placeholders=True,
+        fill_placeholders=not evidence_only,
+        evidence_only=evidence_only,
     )
+    if evidence_only:
+        return {**category, "tree_id": tree_id, "definitions": definitions,
+                "aspects": filled, "problems": problems}
     if problems:
         raise aspects_mod.AspectsUnverified(
             "ASPECTS_UNVERIFIED: "

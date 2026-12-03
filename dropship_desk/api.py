@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from dropship_desk import __version__, config
 from dropship_desk.amazon.product import fetch_variation_offers
+from dropship_desk.ebay import csv_export
 from dropship_desk.ebay import listing as ebay_listing
 from dropship_desk.ebay import oauth as ebay_oauth
 from dropship_desk.ebay.client import EbayApiError
@@ -464,6 +465,19 @@ def create_app() -> FastAPI:
             "file": path.name,
             "rows": [row.to_dict() for row in rows],
         }
+
+    @app.post("/api/upload-items/csv-export")
+    def upload_items_csv_export(body: dict | None = None) -> dict:
+        payload = body or {}
+        try:
+            path = resolve_upload_file(payload.get("file"))
+            return csv_export.export_rows(read_upload_file(path), draft=payload.get("draft", False))
+        except InvalidUploadFile as e:
+            return _invalid_upload_file(e)
+        except UploadFileMissing as e:
+            raise HTTPException(status_code=404, detail=f"UPLOAD_FILE_MISSING: {e.path}") from e
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     @app.post("/api/upload-items/start")
     def upload_items_start(body: dict | None = None) -> dict:
