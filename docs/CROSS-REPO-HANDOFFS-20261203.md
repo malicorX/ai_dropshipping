@@ -10,3 +10,5 @@
 Landed by the project's own gate (full suite, 486 passed, at merge 5c2dfdf):
 931892a, 4e2411e, 42f9290, 09ce2fb (builder: openai), 2ac393b, acdf90d (builder: anthropic).
 The review must come from a third family.
+
+Also owed: b257028 (test data isolation, builder: anthropic; suite 486 passed).
