@@ -17,3 +17,5 @@ Also owed (2026-12-05): sprint3-b0 landed at merge 60d1ad5 without an other-fami
 commits (241d18c, 1f9d2aa, 79e005b, 8511ea4, 8ee4c21, 2ff19f7, 575cf53; builder per sprint records: openai,
 driver: anthropic; the review must come from a third family). Suite at 6763b7f: 571 passed.
 The browser track itself stays stopped (eBay /splashui/challenge); nothing calls these tools automatically.
+
+Also owed (2026-12-05): e045acd (CSV draft export, builder: anthropic; suite 573 passed). Third-party family review.

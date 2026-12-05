@@ -157,9 +157,44 @@ def test_color_of_one_component_cannot_fill_another(batch):
     assert checks(result)[0]["missing"] == ["*C:Futterfarbe"]
 
 
-def test_draft_cannot_fall_back_to_add(batch):
-    with pytest.raises(ValueError, match="Create-Drafts"):
-        csv_export.export_rows(parse_upload_text("B000000001"), draft=True)
+def test_draft_file_matches_ebay_template_and_never_says_add(batch):
+    _, data = batch
+    # Drafts must work without any category template or seller values.
+    for path in (data / "ebay_templates").iterdir():
+        path.unlink()
+    result = csv_export.export_rows(parse_upload_text("B000000001"), draft=True)
+    path = Path(result["files"][0])
+    assert path.name == "draft-category-123.csv"
+    preamble, header, row = list(csv.reader(
+        io.StringIO(path.read_text(encoding="utf-8-sig"), newline=""), delimiter=";"))
+    assert preamble[:3] == ["#INFO", "Version=0.0.2", "Template= eBay-draft-listings-template_DE"]
+    assert header == [
+        "Action(SiteID=Germany|Country=DE|Currency=EUR|Version=1193|CC=UTF-8)",
+        "Custom label (SKU)", "Category ID", "Title", "UPC", "Price", "Quantity",
+        "Item photo URL", "Condition ID", "Description", "Format",
+    ]
+    values = dict(zip(header, row))
+    assert values[csv_export.DRAFT_ACTION_COLUMN] == "Draft"
+    assert (values["Category ID"], values["Price"], values["Quantity"]) == ("123", "25.00", "1")
+    assert (values["Condition ID"], values["Format"], values["UPC"]) == ("NEW", "FixedPrice", "")
+    assert values["Item photo URL"] == "https://img.example/1.jpg|https://img.example/2.jpg"
+    assert "Add" not in row
+
+
+def test_draft_missing_values_never_emit_a_row(batch):
+    _, data = batch
+    (data / "products" / "B000000001" / "hosted_images.json").unlink()
+    (data / "products" / "B000000002" / "ebay_production.json").unlink()
+    result = csv_export.export_rows(parse_upload_text("B000000001\nB000000002"), draft=True)
+    assert result["files"] == []
+    first, second = checks(result)
+    assert first["missing"] == ["Item photo URL"]
+    assert "Category unknown" in second["skipped_reason"]
+
+
+def test_draft_flag_must_be_boolean(batch):
+    with pytest.raises(ValueError, match="true or false"):
+        csv_export.export_rows(parse_upload_text("B000000001"), draft="false")
 
 
 def test_csv_endpoint_reads_default_and_selected_list(batch, tmp_path, monkeypatch):
@@ -180,9 +215,8 @@ def test_csv_endpoint_reads_default_and_selected_list(batch, tmp_path, monkeypat
     assert client.post(path, json={}).status_code == 404
 
 
-def test_cli_accepts_asin_link_and_refuses_unsupported_draft(batch, capsys):
+def test_cli_accepts_asin_link_and_writes_drafts(batch, capsys):
     assert csv_export.main(["https://www.amazon.de/dp/B000000001"]) == 0
     assert Path(json.loads(capsys.readouterr().out)["files"][0]).is_file()
-    with pytest.raises(SystemExit):
-        csv_export.main(["--draft", "B000000001"])
-    assert "Create-Drafts" in capsys.readouterr().err
+    assert csv_export.main(["--draft", "B000000001"]) == 0
+    assert Path(json.loads(capsys.readouterr().out)["files"][0]).name == "draft-category-123.csv"
