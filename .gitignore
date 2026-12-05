@@ -24,3 +24,7 @@ INFO.txt
 /_heartbeat.txt
 /_report.md
 /.ai-router-partial-*.md
+
+# Operator's local input files - never commit (public repository)
+/upload_items/
+/docs/eBay-category-listing-template-*.csv
