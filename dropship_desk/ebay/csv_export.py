@@ -30,10 +30,9 @@ from dropship_desk.upload_items import (
     UploadRow, normalize_asin, parse_upload_text, read_upload_file, resolve_upload_file,
 )
 
-# New listing action specified by the operator. The category template supplies
-# no Create-Drafts action, so a request for a draft must never fall back to Add.
+# "Add" publishes on upload. A draft uses eBay's separate draft template and
+# must never fall back to Add.
 CSV_ACTION = "Add"
-DRAFT_UNVERIFIED = "Create-Drafts action is unspecified in the supplied eBay.de category template"
 CSV_CONDITION_NEW = "1000"
 CSV_QUANTITY = "1"  # Operator rule, docs/sprint3-field-sources.md.
 ACTION_COLUMN = "*Action(SiteID=Germany|Country=DE|Currency=EUR|Version=1193|CC=UTF-8)"
@@ -67,10 +66,23 @@ SUFFIX = [
 ]
 
 
-def csv_bytes(header: list[str], rows: list[dict[str, str]]) -> bytes:
+# Seller Hub "Neue Entwürfe erstellen" template for eBay.de, Version=0.0.2,
+# downloaded 2026-12-05. Drafts have no item specifics and no business policies.
+DRAFT_ACTION_COLUMN = ACTION_COLUMN.removeprefix("*")
+DRAFT_HEADER = [
+    DRAFT_ACTION_COLUMN, "Custom label (SKU)", "Category ID", "Title", "UPC", "Price",
+    "Quantity", "Item photo URL", "Condition ID", "Description", "Format",
+]
+DRAFT_PREAMBLE = ("#INFO", "Version=0.0.2", "Template= eBay-draft-listings-template_DE",
+                  *[""] * 7)
+DRAFT_OPTIONAL = ("UPC",)
+
+
+def csv_bytes(header: list[str], rows: list[dict[str, str]],
+              preamble: tuple[str, ...] = PREAMBLE) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, delimiter=";", lineterminator="\r\n")
-    writer.writerow(PREAMBLE)
+    writer.writerow(preamble)
     writer.writerow(header)
     for row in rows:
         writer.writerow([row.get(column, "") for column in header])
@@ -162,14 +174,14 @@ def _stored_category(asin: str, overrides: dict) -> tuple[str, str]:
     return category, str(source.get("category_name") or "")
 
 
-def _check_item(row, seller, seller_issues, templates):
-    asin = row.asin
+def _item_evidence(asin: str):
+    """Saved evaluation, base fields and the reasons that block any file for this ASIN."""
     candidate = get_candidate_by_asin(asin, read_only=True) or {}
     draft = candidate.get("listing_draft") or _read_json(
         config.DATA_DIR / "products" / asin / "listing_draft.json", dict)
     offer = candidate.get("offer") or {}
-    fields = {**seller, **_draft_fields(asin, candidate, draft)}
-    issues = list(seller_issues)
+    fields = _draft_fields(asin, candidate, draft)
+    issues = []
     if not candidate:
         issues.append("No saved evaluation for this ASIN")
     issues.extend(candidate.get("hard_reject_reasons") or [])
@@ -185,7 +197,40 @@ def _check_item(row, seller, seller_issues, templates):
     except (OSError, ValueError) as exc:
         issues.append(f"PicURL: {exc}")
     overrides = aspects_mod.load_overrides(asin)
-    category, category_name = _stored_category(asin, overrides)
+    return offer, fields, issues, overrides
+
+
+def _report(row, fields, header, missing, unmapped, issues):
+    reasons = list(issues)
+    if missing:
+        reasons.append("Missing required fields: " + ", ".join(missing))
+    return {
+        "line": row.line_no, "asin": row.asin, "category": fields.get("*Category") or fields.get("Category ID"),
+        "filled": [col for col in header if fields.get(col)], "missing": missing,
+        "unmapped": unmapped, "skipped_reason": "; ".join(dict.fromkeys(reasons)),
+    }
+
+
+def _check_draft_item(row):
+    _, fields, issues, overrides = _item_evidence(row.asin)
+    category, _ = _stored_category(row.asin, overrides)
+    if not category:
+        issues.append("Category unknown: no stored category for this ASIN")
+    values = {
+        DRAFT_ACTION_COLUMN: "Draft", "Custom label (SKU)": fields["CustomLabel"],
+        "Category ID": category, "Title": fields["*Title"], "Price": fields.get("*StartPrice", ""),
+        "Quantity": CSV_QUANTITY, "Item photo URL": fields.get("PicURL", ""),
+        "Condition ID": "NEW", "Description": fields["*Description"], "Format": "FixedPrice",
+    }
+    missing = [col for col in DRAFT_HEADER if not values.get(col) and col not in DRAFT_OPTIONAL]
+    return DRAFT_HEADER, values, _report(row, values, DRAFT_HEADER, missing, [], issues)
+
+
+def _check_item(row, seller, seller_issues, templates):
+    offer, fields, issues, overrides = _item_evidence(row.asin)
+    fields = {**seller, **fields}
+    issues = [*seller_issues, *issues]
+    category, category_name = _stored_category(row.asin, overrides)
     header = BASE_HEADER
     if not category:
         issues.append("Category unknown: no stored category for this ASIN")
@@ -205,27 +250,23 @@ def _check_item(row, seller, seller_issues, templates):
             for col in header:
                 if col.startswith(("*C:", "C:")):
                     fields[col] = "|".join(values.get(col.split(":", 1)[1], []))
-    filled = [col for col in header if fields.get(col)]
     missing = [col for col in header if not fields.get(col)
                and (col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS)]
-    unmapped = [col for col in header if col.startswith("C:") and col not in filled]
-    reasons = list(issues)
-    if missing:
-        reasons.append("Missing required fields: " + ", ".join(missing))
-    return header, fields, {
-        "line": row.line_no, "asin": asin, "category": fields.get("*Category"),
-        "filled": filled, "missing": missing, "unmapped": unmapped,
-        "skipped_reason": "; ".join(dict.fromkeys(reasons)),
-    }
+    unmapped = [col for col in header if col.startswith("C:") and not fields.get(col)]
+    return header, fields, _report(row, fields, header, missing, unmapped, issues)
 
 
 def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
                 draft: bool = False) -> dict:
     """Check queued ASINs, then atomically expose the files and their report."""
-    if draft:
-        raise ValueError(DRAFT_UNVERIFIED)
-    templates = load_templates(template_dir())
-    seller, seller_issues = _seller_fields()
+    if not isinstance(draft, bool):
+        raise ValueError("draft must be true or false")
+    # Drafts need neither category templates nor seller values.
+    templates = {} if draft else load_templates(template_dir())
+    seller, seller_issues = ({}, []) if draft else _seller_fields()
+    required = ([col for col in DRAFT_HEADER if col not in DRAFT_OPTIONAL] if draft else
+                [col for col in BASE_HEADER
+                 if col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS])
     groups: dict[str, list[dict[str, str]]] = {}
     headers: dict[str, list[str]] = {}
     checks = []
@@ -236,17 +277,17 @@ def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
                            "skipped_reason": row.reason or "Invalid ASIN"})
             continue
         try:
-            header, fields, check = _check_item(row, seller, seller_issues, templates)
+            header, fields, check = (_check_draft_item(row) if draft
+                                     else _check_item(row, seller, seller_issues, templates))
         except (sqlite3.DatabaseError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
             checks.append({"line": row.line_no, "asin": row.asin, "category": None,
-                           "filled": [], "missing": [col for col in BASE_HEADER
-                               if col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS],
+                           "filled": [], "missing": required,
                            "unmapped": [], "skipped_reason": f"Unreadable listing evidence: {exc}"})
             continue
         checks.append(check)
         if check["skipped_reason"]:
             continue
-        category = fields["*Category"]
+        category = check["category"]
         headers[category] = header
         groups.setdefault(category, []).append(fields)
 
@@ -258,8 +299,9 @@ def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
         staging.mkdir()
         files = []
         for category, values in groups.items():
-            filename = f"category-{category}.csv"
-            (staging / filename).write_bytes(csv_bytes(headers[category], values))
+            filename = f"{'draft-' if draft else ''}category-{category}.csv"
+            preamble = DRAFT_PREAMBLE if draft else PREAMBLE
+            (staging / filename).write_bytes(csv_bytes(headers[category], values, preamble))
             files.append(filename)
         written = sum(len(group) for group in groups.values())
         report = {"written": written, "skipped": len(checks) - written, "items": checks}
@@ -279,15 +321,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("items", nargs="*", help="Amazon.de links or ASINs (default: upload_items.txt)")
     parser.add_argument("--file", help="Select another .txt list in the Desk upload folder")
     parser.add_argument("--output-dir", type=Path, help="Parent folder for timestamped exports")
-    parser.add_argument("--draft", action="store_true", help="Require a verified Create-Drafts action")
+    parser.add_argument("--draft", action="store_true", help="Write eBay draft files; nothing goes live on upload")
     args = parser.parse_args(argv)
-    if args.draft:
-        parser.error(DRAFT_UNVERIFIED)
     if args.items and args.file:
         parser.error("Choose ASINs or an upload list")
     try:
         rows = parse_upload_text("\n".join(args.items)) if args.items else read_upload_file(resolve_upload_file(args.file))
-        result = export_rows(rows, output_root=args.output_dir)
+        result = export_rows(rows, output_root=args.output_dir, draft=args.draft)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2))
