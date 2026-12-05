@@ -12,3 +12,8 @@ Landed by the project's own gate (full suite, 486 passed, at merge 5c2dfdf):
 The review must come from a third family.
 
 Also owed: b257028 (test data isolation, builder: anthropic; suite 486 passed).
+
+Also owed (2026-12-05): sprint3-b0 landed at merge 60d1ad5 without an other-family review of its final
+commits (241d18c, 1f9d2aa, 79e005b, 8511ea4, 8ee4c21, 2ff19f7, 575cf53; builder per sprint records: openai,
+driver: anthropic; the review must come from a third family). Suite at 6763b7f: 571 passed.
+The browser track itself stays stopped (eBay /splashui/challenge); nothing calls these tools automatically.
