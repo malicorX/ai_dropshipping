@@ -220,3 +220,16 @@ def test_cli_accepts_asin_link_and_writes_drafts(batch, capsys):
     assert Path(json.loads(capsys.readouterr().out)["files"][0]).is_file()
     assert csv_export.main(["--draft", "B000000001"]) == 0
     assert Path(json.loads(capsys.readouterr().out)["files"][0]).name == "draft-category-123.csv"
+
+
+def test_description_carries_product_facts_but_no_shop_footer(batch):
+    items, _ = batch
+    items["B000000001"]["listing_draft"].update(
+        intro_html="<p>Rote Tasche.</p>", advantages=["Faltbar"], functions=["Farbe: Rot"],
+        scope_of_delivery=["1x Tasche"],
+        description_html="<p>Rückgabe 30 Tage, Antwort Mo-Sa 9-18 Uhr</p>")
+    result = csv_export.export_rows(parse_upload_text("B000000001"))
+    text = read_category(result["files"][0])[0]["*Description"]
+    assert "Rote Tasche." in text and "Faltbar" in text and "1x Tasche" in text
+    for invented in ("Rückgabe", "Werktage", "Mo–Sa", "Zahlung", "Kontakt", "Fotos"):
+        assert invented not in text
