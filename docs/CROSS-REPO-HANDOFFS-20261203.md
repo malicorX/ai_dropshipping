@@ -19,3 +19,5 @@ driver: anthropic; the review must come from a third family). Suite at 6763b7f: 
 The browser track itself stays stopped (eBay /splashui/challenge); nothing calls these tools automatically.
 
 Also owed (2026-12-05): e045acd (CSV draft export, builder: anthropic; suite 573 passed). Third-party family review.
+
+Also owed (2026-12-09): 926c95d (CSV export description without shop footer, builder: anthropic; suite 574 passed).

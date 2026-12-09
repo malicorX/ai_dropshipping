@@ -65,34 +65,21 @@ def build_description_html(
   {bullets(functions)}
   <h2>Lieferumfang</h2>
   {bullets(scope)}
-  {shop.photo_disclaimer_html}
+  {shop.photo_disclaimer_html or ''}
 </section>
 """
 
-    shop_block = f"""
-<section class="dd-shop">
-  <details class="dd-acc" open>
-    <summary>Versand</summary>
-    <div class="dd-acc-body">{shop.shipping_html}</div>
-  </details>
-  <details class="dd-acc">
-    <summary>Rückgabe</summary>
-    <div class="dd-acc-body">{shop.returns_html}</div>
-  </details>
-  <details class="dd-acc">
-    <summary>Zahlung</summary>
-    <div class="dd-acc-body">{shop.payment_html}</div>
-  </details>
-  <details class="dd-acc">
-    <summary>Feedback</summary>
-    <div class="dd-acc-body">{shop.feedback_html}</div>
-  </details>
-  <details class="dd-acc">
-    <summary>Kontakt</summary>
-    <div class="dd-acc-body">{shop.contact_html}</div>
-  </details>
-</section>
-"""
+    sections = [("Versand", shop.shipping_html, " open"), ("Rückgabe", shop.returns_html, ""),
+                ("Zahlung", shop.payment_html, ""), ("Feedback", shop.feedback_html, ""),
+                ("Kontakt", shop.contact_html, "")]
+    # A section without text is left out entirely, so no heading stands over nothing.
+    NL = chr(10)
+    Q = chr(34)
+    details = "".join(
+        f"{NL}  <details class={Q}dd-acc{Q}{opened}>{NL}    <summary>{name}</summary>{NL}"
+        f"    <div class={Q}dd-acc-body{Q}>{body}</div>{NL}  </details>"
+        for name, body, opened in sections if (body or "").strip())
+    shop_block = f"{NL}<section class={Q}dd-shop{Q}>{details}{NL}</section>{NL}" if details else ""
 
     return f"""<!DOCTYPE html>
 <html lang="de">

@@ -26,6 +26,8 @@ from dropship_desk import config
 from dropship_desk.db import get_candidate_by_asin
 from dropship_desk.ebay import aspects as aspects_mod
 from dropship_desk.ebay import listing
+from dropship_desk.listing_template import apply_listing_template
+from dropship_desk.models import ListingShopSettings
 from dropship_desk.upload_items import (
     UploadRow, normalize_asin, parse_upload_text, read_upload_file, resolve_upload_file,
 )
@@ -141,13 +143,26 @@ def _seller_fields() -> tuple[dict[str, str], list[str]]:
             if saved.get(column) is not None}, []
 
 
+# Shipping, return and payment terms come from the eBay business policies attached to
+# the listing. The shop footer texts are unverified copy and must not reach a listing.
+PLAIN_SHOP = ListingShopSettings(
+    shipping_html="", returns_html="", payment_html="", feedback_html="",
+    contact_html="", photo_disclaimer_html="")
+
+
+def _description(draft: dict) -> str:
+    if draft.get("intro_html"):
+        return str(apply_listing_template(draft, PLAIN_SHOP)["description_html"])
+    return str(draft.get("description_html") or "")
+
+
 def _draft_fields(asin: str, candidate: dict, draft: dict) -> dict[str, str]:
     fields = {
         ACTION_COLUMN: CSV_ACTION, "CustomLabel": listing.sku_for_asin(asin),
         "*ConditionID": CSV_CONDITION_NEW, "*Quantity": CSV_QUANTITY,
         "*Format": "FixedPrice", "*Duration": "GTC", "VAT%": f"{listing.VAT_PERCENTAGE:g}",
         "*Title": str(draft.get("title") or "").strip(),
-        "*Description": listing.ebay_safe_description(draft.get("description_html") or ""),
+        "*Description": listing.ebay_safe_description(_description(draft)),
     }
     try:
         price = listing.canonical_price(candidate.get("ebay_price"))
