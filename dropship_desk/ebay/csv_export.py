@@ -444,7 +444,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results", type=Path, help="Record the listed items of a Seller Hub result file")
     parser.add_argument("--revise", action="store_true",
                         help="Replace the description of the named live items")
+    parser.add_argument("--host-images", action="store_true",
+                        help="Publish the named items' photos to listing-images/ and push")
     args = parser.parse_args(argv)
+    if args.host_images:
+        from dropship_desk.ebay.image_host import host_images
+        try:
+            print(json.dumps({item: host_images(item) for item in args.items}, indent=2))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.revise:
         result = export_revision(args.items, output_root=args.output_dir)
         print(json.dumps(result, ensure_ascii=False, indent=2))
