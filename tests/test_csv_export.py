@@ -233,3 +233,15 @@ def test_description_carries_product_facts_but_no_shop_footer(batch):
     assert "Rote Tasche." in text and "Faltbar" in text and "1x Tasche" in text
     for invented in ("Rückgabe", "Werktage", "Mo–Sa", "Zahlung", "Kontakt", "Fotos"):
         assert invented not in text
+
+
+def test_long_aspect_keeps_whole_leading_parts_only(batch):
+    items, _ = batch
+    first, second = "Rot " * 6, "Blau " * 5
+    items["B000000001"]["offer"]["specs"].update(Farbe=f"{first.strip()}/{second.strip()}/{'x' * 40}")
+    items["B000000001"]["offer"]["specs"].update(Marke="y" * 66)
+    result = csv_export.export_rows(parse_upload_text("B000000001"))
+    assert checks(result)[0]["missing"] == ["*C:Marke"]
+    items["B000000001"]["offer"]["specs"].update(Marke="Test")
+    result = csv_export.export_rows(parse_upload_text("B000000001"))
+    assert read_category(result["files"][0])[0]["C:Farbe"] == f"{first.strip()}/{second.strip()}"

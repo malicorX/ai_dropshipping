@@ -100,6 +100,20 @@ POLICY_COLUMNS = SELLER_COLUMNS[3:]
 BASE_HEADER = [*PREFIX, *SUFFIX]
 
 
+# eBay rejects an item specific longer than this (upload error 21919308).
+ASPECT_MAX = 65
+
+
+def _fit_aspect(value: str) -> str:
+    """Keep the leading '/'-separated parts that fit; never cut inside a part."""
+    kept: list[str] = []
+    for part in value.split("/"):
+        if len("/".join([*kept, part])) > ASPECT_MAX:
+            break
+        kept.append(part)
+    return "/".join(kept).strip()
+
+
 def _read_json(path: Path, kind: type):
     """Return an empty value for an absent file; refuse unreadable content."""
     if not path.is_file():
@@ -264,7 +278,8 @@ def _check_item(row, seller, seller_issues, templates):
                 definitions, offer, overrides, category_name=category_name, evidence_only=True)
             for col in header:
                 if col.startswith(("*C:", "C:")):
-                    fields[col] = "|".join(values.get(col.split(":", 1)[1], []))
+                    found = map(_fit_aspect, values.get(col.split(":", 1)[1], []))
+                    fields[col] = "|".join(v for v in found if v)
     missing = [col for col in header if not fields.get(col)
                and (col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS)]
     unmapped = [col for col in header if col.startswith("C:") and not fields.get(col)]
