@@ -25,3 +25,5 @@ Also owed (2026-12-09): 926c95d (CSV export description without shop footer, bui
 Also owed (2026-12-11): 5dc3013 (item specific length limit, builder: anthropic; suite 575 passed).
 
 Also owed (2026-12-11): 40231d1 (duplicate-listing guard, builder: anthropic; suite 576 passed).
+
+Also owed (2026-12-11): b36ca2a (description styling and footer file, builder: anthropic; suite 577 passed).

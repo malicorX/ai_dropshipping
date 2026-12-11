@@ -3,6 +3,7 @@
 Works without eBay API access. Everything comes from local files in DATA_DIR:
   ebay_templates/*.csv                Seller Hub category templates (one per category)
   ebay_templates/seller.json          seller values keyed by CSV column name
+  ebay_templates/footer.json          optional description footer, verified sentences only
   products/<ASIN>/ebay_production.json  stored category (or the operator override file)
   products/<ASIN>/hosted_images.json    list of public https picture URLs
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import io
 import json
 import math
@@ -29,8 +31,6 @@ from dropship_desk import config
 from dropship_desk.db import get_candidate_by_asin
 from dropship_desk.ebay import aspects as aspects_mod
 from dropship_desk.ebay import listing
-from dropship_desk.listing_template import apply_listing_template
-from dropship_desk.models import ListingShopSettings
 from dropship_desk.upload_items import (
     UploadRow, normalize_asin, parse_upload_text, published_listing_state, read_upload_file,
     resolve_upload_file,
@@ -161,17 +161,45 @@ def _seller_fields() -> tuple[dict[str, str], list[str]]:
             if saved.get(column) is not None}, []
 
 
-# Shipping, return and payment terms come from the eBay business policies attached to
-# the listing. The shop footer texts are unverified copy and must not reach a listing.
-PLAIN_SHOP = ListingShopSettings(
-    shipping_html="", returns_html="", payment_html="", feedback_html="",
-    contact_html="", photo_disclaimer_html="")
+# Inline styles only: ebay_safe_description removes <style> blocks and classes.
+ACCENT = "#0f6e56"
+WRAP = ("max-width:720px;margin:0 auto;padding:16px;font-family:Arial,Helvetica,sans-serif;"
+        "color:#1a1a1a;line-height:1.5;background:#ffffff;border:1px solid #e5e7eb")
+H1 = f"font-size:22px;margin:0 0 14px;padding-bottom:8px;border-bottom:3px solid {ACCENT}"
+H2 = f"font-size:16px;margin:20px 0 8px;color:{ACCENT}"
+BAR = f"margin:0;padding:10px 14px;font-size:15px;background:{ACCENT};color:#ffffff"
+
+
+def _footer() -> str:
+    """Boxes below the product text, from the operator's own verified sentences.
+
+    ebay_templates/footer.json is a list of [title, [line, ...]]. Without the file
+    there is no footer; the shop's stock texts are unverified and are never used.
+    """
+    boxes = []
+    for title, lines in _read_json(template_dir() / "footer.json", list):
+        items = "".join(f'<li style="margin:5px 0">{html.escape(str(x))}</li>' for x in lines)
+        boxes.append(f'<div style="margin-top:12px;border:1px solid #dddddd"><h3 style="{BAR}">'
+                     f'{html.escape(str(title))}</h3><ul style="margin:10px 0;padding:0 14px 0 32px;'
+                     f'font-size:14px">{items}</ul></div>')
+    return "".join(boxes)
 
 
 def _description(draft: dict) -> str:
-    if draft.get("intro_html"):
-        return str(apply_listing_template(draft, PLAIN_SHOP)["description_html"])
-    return str(draft.get("description_html") or "")
+    if not draft.get("intro_html"):
+        return str(draft.get("description_html") or "")
+    parts = [f'<h1 style="{H1}">{html.escape(str(draft.get("title") or ""))}</h1>',
+             str(draft["intro_html"])]
+    for title, key in (("Vorteile", "advantages"), ("Funktionen &amp; Details", "functions"),
+                       ("Lieferumfang", "scope_of_delivery")):
+        value = draft.get(key) or []
+        lines = [value] if isinstance(value, str) else value
+        items = "".join(f'<li style="margin:4px 0">{html.escape(str(x))}</li>'
+                        for x in lines if str(x).strip())
+        if items:
+            parts.append(f'<h2 style="{H2}">{title}</h2><ul style="margin:0 0 8px;'
+                         f'padding-left:20px">{items}</ul>')
+    return f'<div style="{WRAP}">{"".join(parts)}{_footer()}</div>'
 
 
 def _draft_fields(asin: str, candidate: dict, draft: dict) -> dict[str, str]:
