@@ -5,6 +5,9 @@ Works without eBay API access. Everything comes from local files in DATA_DIR:
   ebay_templates/seller.json          seller values keyed by CSV column name
   products/<ASIN>/ebay_production.json  stored category (or the operator override file)
   products/<ASIN>/hosted_images.json    list of public https picture URLs
+
+After every live upload, download the result file from Seller Hub and record it with
+`--results <file>`. A recorded ASIN is never exported again.
 """
 
 from __future__ import annotations
@@ -29,7 +32,8 @@ from dropship_desk.ebay import listing
 from dropship_desk.listing_template import apply_listing_template
 from dropship_desk.models import ListingShopSettings
 from dropship_desk.upload_items import (
-    UploadRow, normalize_asin, parse_upload_text, read_upload_file, resolve_upload_file,
+    UploadRow, normalize_asin, parse_upload_text, published_listing_state, read_upload_file,
+    resolve_upload_file,
 )
 
 # "Add" publishes on upload. A draft uses eBay's separate draft template and
@@ -211,6 +215,9 @@ def _item_evidence(asin: str):
     offer = candidate.get("offer") or {}
     fields = _draft_fields(asin, candidate, draft)
     issues = []
+    live = published_listing_state(asin, "production")
+    if live:
+        issues.append(f"Already live on eBay: item {live.get('listing_id') or 'unknown'}")
     if not candidate:
         issues.append("No saved evaluation for this ASIN")
     issues.extend(candidate.get("hard_reject_reasons") or [])
@@ -346,13 +353,45 @@ def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
             "written": written, "skipped": report["skipped"]}
 
 
+def record_results(path: Path) -> dict:
+    """Mark every ASIN that a Seller Hub result file reports as listed."""
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252")
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=";")
+    if not {"Action", "Status", "ItemID", "CustomLabel"} <= set(reader.fieldnames or []):
+        raise ValueError(f"{path.name} is not an eBay upload result file")
+    recorded, ignored = {}, []
+    for row in reader:
+        label, item_id = (row["CustomLabel"] or "").strip(), (row["ItemID"] or "").strip()
+        asin = normalize_asin(label.removeprefix("DD-"))
+        if (row["Action"] != "Add" or row["Status"] not in ("Success", "Warning")
+                or not item_id.isdigit() or not asin or listing.sku_for_asin(asin) != label):
+            ignored.append({"sku": label, "status": row["Status"]})
+            continue
+        state = listing.load_listing_state(asin, "production")
+        state.update(status="published", listing_id=item_id, error="")
+        listing.save_listing_state(asin, state, "production")
+        recorded[asin] = item_id
+    return {"recorded": recorded, "ignored": ignored}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("items", nargs="*", help="Amazon.de links or ASINs (default: upload_items.txt)")
     parser.add_argument("--file", help="Select another .txt list in the Desk upload folder")
     parser.add_argument("--output-dir", type=Path, help="Parent folder for timestamped exports")
     parser.add_argument("--draft", action="store_true", help="Write eBay draft files; nothing goes live on upload")
+    parser.add_argument("--results", type=Path, help="Record the listed items of a Seller Hub result file")
     args = parser.parse_args(argv)
+    if args.results:
+        try:
+            print(json.dumps(record_results(args.results), indent=2))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.items and args.file:
         parser.error("Choose ASINs or an upload list")
     try:

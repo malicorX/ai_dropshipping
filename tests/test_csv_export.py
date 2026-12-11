@@ -245,3 +245,21 @@ def test_long_aspect_keeps_whole_leading_parts_only(batch):
     items["B000000001"]["offer"]["specs"].update(Marke="Test")
     result = csv_export.export_rows(parse_upload_text("B000000001"))
     assert read_category(result["files"][0])[0]["C:Farbe"] == f"{first.strip()}/{second.strip()}"
+
+
+def test_recorded_result_blocks_a_second_listing(batch, tmp_path, capsys):
+    header = "Line Number;Action;Status;ItemID;CustomLabel"
+    report = tmp_path / "result.csv"
+    report.write_text("\n".join([
+        header, "2;Add;Warning;801000000001;DD-B000000001", "3;Add;Failure;;DD-B000000002",
+        "4;Add;Success;801000000003;foreign-sku",
+    ]), encoding="utf-8-sig")
+    assert csv_export.main(["--results", str(report)]) == 0
+    assert json.loads(capsys.readouterr().out)["recorded"] == {"B000000001": "801000000001"}
+    for draft in (False, True):
+        result = csv_export.export_rows(parse_upload_text("B000000001\nB000000002"), draft=draft)
+        assert (result["written"], result["skipped"]) == (1, 1)
+        assert "Already live on eBay: item 801000000001" in checks(result)[0]["skipped_reason"]
+    report.write_text("not;a;result", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        csv_export.main(["--results", str(report)])
