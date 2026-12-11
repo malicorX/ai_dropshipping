@@ -31,3 +31,5 @@ Also owed (2026-12-11): b36ca2a (description styling and footer file, builder: a
 Also owed (2026-12-11): 7392fcd (description revision file, builder: anthropic; suite 578 passed).
 
 Also owed (2026-12-11): c83e490 (listing picture publishing, builder: anthropic; suite 580 passed).
+
+Also owed (2026-12-11): 14f981c (claim check before CSV export, builder: anthropic; suite 585 passed; see docs/claim-check-20261211.md).

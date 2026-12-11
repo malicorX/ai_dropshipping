@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from dropship_desk import config
+from dropship_desk import claim_check, config
 from dropship_desk.ebay import csv_export
 from dropship_desk.upload_items import parse_upload_text
 
@@ -62,6 +62,7 @@ def batch(tmp_path, monkeypatch):
     def no_network(*args, **kwargs):
         pytest.fail("the export must not use the network")
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
+    monkeypatch.setattr(claim_check, "ask_judge", lambda facts, claim: {"supported": True, "quote": facts})
     folder = tmp_path / "ebay_templates"
     folder.mkdir()
     template(folder, "123", ["*C:Marke", "C:Farbe", "C:Unbekannt"])

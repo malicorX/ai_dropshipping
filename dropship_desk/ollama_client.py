@@ -226,7 +226,7 @@ def enforce_facts(
         if _numbers(line) - fact_nums:
             return False
         low = str(line).casefold()
-        if any(w in low and w not in fact_text for w in _CLAIM_WORDS):
+        if any(w in low and w not in fact_text for w in CLAIM_WORDS):
             return False
         words = _stems(line)
         if not words:
@@ -267,7 +267,7 @@ def enforce_facts(
 
 
 MAX_CLOSENESS = 0.55
-_CLAIM_WORDS = (
+CLAIM_WORDS = (
     "wasserdicht", "wasserabweisend", "garantie", "langlebig", "atmungsaktiv", "rutschfest",
     "antibakteriell", "umweltfreundlich", "nachhaltig", "bruchsicher", "unzerstörbar",
     "hypoallergen", "zertifiziert", "geprüft", "bestseller", "testsieger", "premium",
