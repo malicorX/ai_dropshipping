@@ -276,3 +276,15 @@ def test_description_is_styled_inline_and_footer_comes_only_from_the_file(batch)
     styled = csv_export.export_rows(parse_upload_text("B000000001"))
     text = read_category(styled["files"][0])[0]["*Description"]
     assert "R\u00fcckgabe</h3>" in text and "14 Tage</li>" in text and "<style" not in text
+
+
+def test_revision_changes_only_the_description_of_a_recorded_item(batch, capsys):
+    from dropship_desk.ebay import listing
+    listing.save_listing_state("B000000001", {"status": "published", "listing_id": "801000000001"},
+                               "production")
+    assert csv_export.main(["--revise", "B000000001", "B000000002"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["written"] == 1 and result["skipped"][0]["asin"] == "B000000002"
+    row, = read_category(result["files"][0])
+    assert list(row) == [csv_export.ACTION_COLUMN, "ItemID", "*Description"]
+    assert (row[csv_export.ACTION_COLUMN], row["ItemID"]) == ("Revise", "801000000001")

@@ -381,6 +381,35 @@ def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
             "written": written, "skipped": report["skipped"]}
 
 
+def export_revision(asins: list[str], *, output_root: Path | None = None) -> dict:
+    """Write a file that replaces only the description of recorded live items."""
+    header = [ACTION_COLUMN, "ItemID", "*Description"]
+    rows, skipped = [], []
+    for value in asins:
+        asin = normalize_asin(value)
+        live = published_listing_state(asin, "production") if asin else None
+        if not live or not str(live.get("listing_id") or "").isdigit():
+            skipped.append({"asin": value, "skipped_reason": "Not recorded as live"})
+            continue
+        candidate = get_candidate_by_asin(asin, read_only=True) or {}
+        draft = candidate.get("listing_draft") or _read_json(
+            config.DATA_DIR / "products" / asin / "listing_draft.json", dict)
+        text = listing.ebay_safe_description(_description(draft))
+        if not text:
+            skipped.append({"asin": asin, "skipped_reason": "No saved description"})
+            continue
+        rows.append({ACTION_COLUMN: "Revise", "ItemID": str(live["listing_id"]), "*Description": text})
+    files = []
+    if rows:
+        root = (output_root or config.DATA_DIR / "csv_export").resolve()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        (root / stamp).mkdir(parents=True)
+        path = root / stamp / "revise-description.csv"
+        path.write_bytes(csv_bytes(header, rows))
+        files.append(str(path))
+    return {"files": files, "written": len(rows), "skipped": skipped}
+
+
 def record_results(path: Path) -> dict:
     """Mark every ASIN that a Seller Hub result file reports as listed."""
     data = path.read_bytes()
@@ -413,7 +442,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, help="Parent folder for timestamped exports")
     parser.add_argument("--draft", action="store_true", help="Write eBay draft files; nothing goes live on upload")
     parser.add_argument("--results", type=Path, help="Record the listed items of a Seller Hub result file")
+    parser.add_argument("--revise", action="store_true",
+                        help="Replace the description of the named live items")
     args = parser.parse_args(argv)
+    if args.revise:
+        result = export_revision(args.items, output_root=args.output_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["written"] and not result["skipped"] else 1
     if args.results:
         try:
             print(json.dumps(record_results(args.results), indent=2))
