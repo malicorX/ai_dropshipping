@@ -263,3 +263,16 @@ def test_recorded_result_blocks_a_second_listing(batch, tmp_path, capsys):
     report.write_text("not;a;result", encoding="utf-8")
     with pytest.raises(SystemExit):
         csv_export.main(["--results", str(report)])
+
+
+def test_description_is_styled_inline_and_footer_comes_only_from_the_file(batch):
+    items, data = batch
+    items["B000000001"]["listing_draft"].update(intro_html="<p>Rote Tasche.</p>", advantages=["A <b>"])
+    plain = csv_export.export_rows(parse_upload_text("B000000001"))
+    text = read_category(plain["files"][0])[0]["*Description"]
+    assert 'style="max-width:720px' in text and "A &lt;b&gt;" in text and "R\u00fcckgabe" not in text
+    (data / "ebay_templates" / "footer.json").write_text(
+        json.dumps([["R\u00fcckgabe", ["14 Tage"]]]), encoding="utf-8")
+    styled = csv_export.export_rows(parse_upload_text("B000000001"))
+    text = read_category(styled["files"][0])[0]["*Description"]
+    assert "R\u00fcckgabe</h3>" in text and "14 Tage</li>" in text and "<style" not in text
