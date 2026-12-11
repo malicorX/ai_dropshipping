@@ -27,7 +27,7 @@ from decimal import InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from dropship_desk import config
+from dropship_desk import claim_check, config
 from dropship_desk.db import get_candidate_by_asin
 from dropship_desk.ebay import aspects as aspects_mod
 from dropship_desk.ebay import listing
@@ -186,10 +186,11 @@ def _footer() -> str:
 
 
 def _description(draft: dict) -> str:
-    if not draft.get("intro_html"):
+    listed = any(draft.get(key) for key in ("advantages", "functions"))
+    if not draft.get("intro_html") and (draft.get("description_html") or not listed):
         return str(draft.get("description_html") or "")
     parts = [f'<h1 style="{H1}">{html.escape(str(draft.get("title") or ""))}</h1>',
-             str(draft["intro_html"])]
+             str(draft.get("intro_html") or "")]
     for title, key in (("Vorteile", "advantages"), ("Funktionen &amp; Details", "functions"),
                        ("Lieferumfang", "scope_of_delivery")):
         value = draft.get(key) or []
@@ -261,10 +262,18 @@ def _item_evidence(asin: str):
     except (OSError, ValueError) as exc:
         issues.append(f"PicURL: {exc}")
     overrides = aspects_mod.load_overrides(asin)
-    return offer, fields, issues, overrides
+    dropped: list[str] = []
+    if not issues:
+        # Last gate before a file: only statements backed by the Amazon facts go out.
+        try:
+            checked, dropped = claim_check.check_draft(draft, candidate)
+            fields["*Description"] = listing.ebay_safe_description(_description(checked))
+        except claim_check.ClaimCheckError as exc:
+            issues.append(str(exc))
+    return offer, fields, issues, overrides, dropped
 
 
-def _report(row, fields, header, missing, unmapped, issues):
+def _report(row, fields, header, missing, unmapped, issues, dropped):
     reasons = list(issues)
     if missing:
         reasons.append("Missing required fields: " + ", ".join(missing))
@@ -272,11 +281,12 @@ def _report(row, fields, header, missing, unmapped, issues):
         "line": row.line_no, "asin": row.asin, "category": fields.get("*Category") or fields.get("Category ID"),
         "filled": [col for col in header if fields.get(col)], "missing": missing,
         "unmapped": unmapped, "skipped_reason": "; ".join(dict.fromkeys(reasons)),
+        "claims_dropped": dropped,
     }
 
 
 def _check_draft_item(row):
-    _, fields, issues, overrides = _item_evidence(row.asin)
+    _, fields, issues, overrides, dropped = _item_evidence(row.asin)
     category, _ = _stored_category(row.asin, overrides)
     if not category:
         issues.append("Category unknown: no stored category for this ASIN")
@@ -287,11 +297,11 @@ def _check_draft_item(row):
         "Condition ID": "NEW", "Description": fields["*Description"], "Format": "FixedPrice",
     }
     missing = [col for col in DRAFT_HEADER if not values.get(col) and col not in DRAFT_OPTIONAL]
-    return DRAFT_HEADER, values, _report(row, values, DRAFT_HEADER, missing, [], issues)
+    return DRAFT_HEADER, values, _report(row, values, DRAFT_HEADER, missing, [], issues, dropped)
 
 
 def _check_item(row, seller, seller_issues, templates):
-    offer, fields, issues, overrides = _item_evidence(row.asin)
+    offer, fields, issues, overrides, dropped = _item_evidence(row.asin)
     fields = {**seller, **fields}
     issues = [*seller_issues, *issues]
     category, category_name = _stored_category(row.asin, overrides)
@@ -318,7 +328,7 @@ def _check_item(row, seller, seller_issues, templates):
     missing = [col for col in header if not fields.get(col)
                and (col.startswith("*") or col == "PicURL" or col in POLICY_COLUMNS)]
     unmapped = [col for col in header if col.startswith("C:") and not fields.get(col)]
-    return header, fields, _report(row, fields, header, missing, unmapped, issues)
+    return header, fields, _report(row, fields, header, missing, unmapped, issues, dropped)
 
 
 def export_rows(rows: list[UploadRow], *, output_root: Path | None = None,
@@ -394,6 +404,11 @@ def export_revision(asins: list[str], *, output_root: Path | None = None) -> dic
         candidate = get_candidate_by_asin(asin, read_only=True) or {}
         draft = candidate.get("listing_draft") or _read_json(
             config.DATA_DIR / "products" / asin / "listing_draft.json", dict)
+        try:
+            draft, _ = claim_check.check_draft(draft, candidate)
+        except claim_check.ClaimCheckError as exc:
+            skipped.append({"asin": asin, "skipped_reason": str(exc)})
+            continue
         text = listing.ebay_safe_description(_description(draft))
         if not text:
             skipped.append({"asin": asin, "skipped_reason": "No saved description"})
