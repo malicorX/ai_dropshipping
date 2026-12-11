@@ -21,3 +21,5 @@ The browser track itself stays stopped (eBay /splashui/challenge); nothing calls
 Also owed (2026-12-05): e045acd (CSV draft export, builder: anthropic; suite 573 passed). Third-party family review.
 
 Also owed (2026-12-09): 926c95d (CSV export description without shop footer, builder: anthropic; suite 574 passed).
+
+Also owed (2026-12-11): 5dc3013 (item specific length limit, builder: anthropic; suite 575 passed).
